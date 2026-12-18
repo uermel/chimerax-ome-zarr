@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import deque
 from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -118,19 +119,74 @@ def _level_transform(multiscales, dataset) -> np.ndarray:
     return transform
 
 
-def source_from_group(group, metadata=None) -> ArrayPyramidSource:
-    """Adapt a normalized ChimeraX OME-Zarr group to a Lodstone source."""
+def context_level_count(arrays, spatial_axes, *, max_extent: int, max_bytes: int) -> int:
+    """Number of levels to stream, ending at the first one usable as context.
+
+    Lodstone keeps the coarsest level resident as a context volume beneath the
+    camera-focused detail. Deep pyramids continue far below a useful size (a
+    1.4 TB image ends in a single voxel), leaving no visible context once the
+    view zooms in. Levels coarser than the first one that fits within the
+    context budget are dropped; if none fits, every level is kept.
+    """
+
+    for index, array in enumerate(arrays):
+        shape = [int(array.shape[axis]) for axis in spatial_axes]
+        if max(shape) <= max_extent and math.prod(shape) * np.dtype(array.dtype).itemsize <= max_bytes:
+            return index + 1
+    return len(arrays)
+
+
+def source_from_group(group, metadata=None, *, context_limits: tuple[int, int] | None = None) -> ArrayPyramidSource:
+    """Adapt a normalized ChimeraX OME-Zarr group to a Lodstone source.
+
+    ``context_limits`` (maximum extent, maximum bytes) drops levels coarser than
+    the first one usable as a context volume; see ``context_level_count``.
+    """
 
     metadata = metadata or parse_ome_zarr_metadata(group)
     multiscales = metadata.multiscales
-    arrays = [group[dataset.path] for dataset in multiscales.datasets]
-    transforms = [_level_transform(multiscales, dataset) for dataset in multiscales.datasets]
+    datasets = list(multiscales.datasets)
+    arrays = [group[dataset.path] for dataset in datasets]
+    if context_limits is not None:
+        max_extent, max_bytes = context_limits
+        count = context_level_count(arrays, multiscales.spatial_indices, max_extent=max_extent, max_bytes=max_bytes)
+        arrays, datasets = arrays[:count], datasets[:count]
+    transforms = [_level_transform(multiscales, dataset) for dataset in datasets]
     return ArrayPyramidSource(
         arrays,
         axes=tuple(axis.name for axis in multiscales.axes),
         transforms=transforms,
         chunks=[tuple(int(value) for value in array.chunks) for array in arrays],
     )
+
+
+def _pyramid_in_view(pyramid, view: View) -> bool:
+    """Return False only when the image's box is certainly outside the view frustum.
+
+    Conservative clip-space test: the box is culled only if all eight corners lie
+    outside the same clip plane. Coordinates follow Lodstone's convention
+    (``voxel_to_world`` of the finest level, then the displayed axes).
+    """
+
+    level = pyramid.levels[0]
+    base = np.array([0.0 if value is None else float(value) for value in view.index], dtype=np.float64)
+    corners = []
+    for upper in product((False, True), repeat=len(view.displayed_axes)):
+        point = base.copy()
+        for axis, is_upper in zip(view.displayed_axes, upper, strict=True):
+            point[axis] = float(level.shape[axis]) if is_upper else 0.0
+        corners.append(point)
+    homogeneous = np.concatenate([np.asarray(corners), np.ones((len(corners), 1))], axis=1)
+    world = (np.asarray(level.voxel_to_world, dtype=np.float64) @ homogeneous.T).T
+    local = np.zeros((len(corners), 4), dtype=np.float64)
+    for local_axis, data_axis in enumerate(view.displayed_axes):
+        local[:, local_axis] = world[:, data_axis]
+    local[:, 3] = 1.0
+    clip = (np.asarray(view.world_to_clip, dtype=np.float64) @ local.T).T
+    if not np.all(np.isfinite(clip)):
+        return True
+    w = clip[:, 3]
+    return not any(np.all(clip[:, axis] > w) or np.all(clip[:, axis] < -w) for axis in range(3))
 
 
 class ChimeraXDispatcher:
@@ -229,7 +285,11 @@ class ChimeraXVolumeTarget:
 
         # Establish bounds before the first camera-driven plan. This lets the
         # normal ChimeraX open/view logic position the camera around the data.
-        self._bounds_resource = self._create_bounds_volume(self._context_level)
+        # Use the finest level's extent: a deep pyramid's coarsest level can be
+        # a single voxel, whose zero-size bounds would fit the camera onto a
+        # point inside the data and make the first plan request full
+        # resolution everywhere.
+        self._bounds_resource = self._create_bounds_volume(0)
         self._bounds_resource[2].display = self._channel_active()
 
     def layout(self, view, pyramid) -> Layout:
@@ -638,6 +698,16 @@ class ChimeraXVolumeTarget:
             (0,) * len(shape),
             step_scale=step_scale,
         )
+        # Outline the data's extent until the first streamed level replaces
+        # this placeholder, so the user sees where data is coming in.
+        # The guard keeps this from being captured as a user display change.
+        set_parameters = getattr(resource[2], "set_parameters", None)
+        if set_parameters is not None:
+            self._synchronizing_display = True
+            try:
+                set_parameters(show_outline_box=True)
+            finally:
+                self._synchronizing_display = False
         resource[2].update_drawings()
         return resource
 
@@ -1157,8 +1227,19 @@ class LodstoneVolumeController:
             batch_size=8,
             runtime=owner.runtime,
         )
+        # User-facing progress: "starting" until the first plan is submitted,
+        # then "planning", "loading", "complete", "failed" or "out of view".
+        self.phase = "starting"
+        self.planned_level = None
+        self.last_status = None
         self._disconnect_status = self.stream.on_status_changed(self._status_changed)
         self._handler = self.session.triggers.add_handler("graphics update", self._graphics_update)
+
+    def _set_phase(self, phase: str) -> None:
+        self.phase = phase
+        report = getattr(self.owner, "report_stream_status", None)
+        if report is not None:
+            report()
 
     def _graphics_update(self, *_args) -> None:
         # The open command constructs the model before adding it to the
@@ -1171,6 +1252,15 @@ class LodstoneVolumeController:
         if self._signature is not None and np.allclose(signature, self._signature, rtol=1e-7, atol=1e-7):
             return
         self._signature = signature
+        # Lodstone's planner searches every block of a level for visible
+        # tiles, so planning a view that cannot see the data walks the whole
+        # pyramid (over a minute for a 14-level, terabyte-scale image). This
+        # also covers the transient camera ChimeraX uses before the open
+        # command fits the view to the new model.
+        if not _pyramid_in_view(self.source.pyramid, view):
+            if self._target_level is not None:
+                self._set_phase("out of view")
+            return
         self._request_epoch += 1
         self.target.invalidate_request(self._request_epoch)
         if self._target_level is None:
@@ -1198,8 +1288,13 @@ class LodstoneVolumeController:
         self._request_epoch += 1
         request_epoch = self._request_epoch
         previous_target_level = self._target_level
+        self._set_phase("planning")
 
         def calculate():
+            # The planning thread runs one plan at a time. Skip views that a
+            # newer camera position has superseded while they were queued.
+            if request_epoch != self._request_epoch or self.owner.deleted:
+                return None
             started = perf_counter()
             plan = self._plan_view(view, previous_target_level)
             self.target._record_timing(
@@ -1225,6 +1320,8 @@ class LodstoneVolumeController:
                         f"Lodstone {self.target.name} planning failed: {error}",  # noqa: G004
                     ),
                 )
+                return
+            if plan is None:
                 return
 
             def submit() -> None:
@@ -1258,35 +1355,44 @@ class LodstoneVolumeController:
         if request_epoch != self._request_epoch or self.owner.deleted:
             return
         if not plan.desired:
-            self.session.logger.status(
-                f"Lodstone {self.target.name}: waiting for a valid fitted view",
-                blank_after=3,
-            )
+            self._set_phase("out of view")
             return
         if plan.coverage == self._active_coverage:
+            # Same coverage as the running or finished stream: nothing new to load.
+            self._set_phase(self._phase_from_status())
             return
         self.target.register_plan(plan, request_epoch, reason)
         self._target_level = plan.target_level
+        self.planned_level = plan.target_level
+        self.last_status = None
         self.stream.submit(view, plan)
         self._active_coverage = plan.coverage
-        message = f"Lodstone {self.target.name}: loading {len(plan.wanted)} blocks toward level {plan.target_level}"
-        self.session.logger.status(message)
+        self._set_phase("loading")
+
+    def _phase_from_status(self) -> str:
+        status = self.last_status
+        if status is None:
+            return "loading" if self._active_coverage is not None else "starting"
+        return {"complete": "complete", "failed": "failed"}.get(status.state, "loading")
 
     def _status_changed(self, status) -> None:
+        self.last_status = status
         if status.state == "failed":
             self.session.logger.warning(
                 f"Lodstone {self.target.name} failed: {status.error}",  # noqa: G004
             )
+            self._set_phase("failed")
         elif status.state == "complete":
             mib = status.bytes_read / 1024**2
             active = None if self.target.current_window is None else self.target.current_window.level
-            message = (
-                f"Lodstone {self.target.name}: active L{active}, "
-                f"target L{self._target_level} "
-                f"({status.resident} blocks, {mib:.1f} MiB read)"
+            label = getattr(self.owner, "level_label", lambda level: f"L{level}")
+            self.session.logger.info(
+                f"Streaming {self.target.name}: showing {label(active)} "  # noqa: G004
+                f"({status.resident} blocks, {mib:.1f} MiB read)",
             )
-            self.session.logger.info(message)
-            self.session.logger.status(message)
+            self._set_phase("complete")
+        elif status.state == "loading":
+            self._set_phase("loading")
 
     def _view(self):
         main_view = self.session.main_view
@@ -1364,9 +1470,15 @@ class LodstoneZarrModel(Model):
         self.dispatcher = None
         self.runtime = None
         self.controllers = []
+        self._status_message = None
+        self._status_time = 0.0
         self.group = group
         self.ome_zarr_metadata = metadata = parse_ome_zarr_metadata(group)
-        self.source = source_from_group(group, metadata)
+        self.source = source_from_group(
+            group,
+            metadata,
+            context_limits=(DEFAULT_MAX_FOCUS_DIMENSION, min(gpu_budget, DEFAULT_SNAPSHOT_BUDGET)),
+        )
         multiscales = metadata.multiscales
         displayed_axes = multiscales.spatial_indices
         axes_types = [axis.type for axis in multiscales.axes]
@@ -1413,6 +1525,7 @@ class LodstoneZarrModel(Model):
                     self.dispatcher,
                 ),
             )
+        self.report_stream_status()
 
     @property
     def scales(self):
@@ -1436,6 +1549,72 @@ class LodstoneZarrModel(Model):
             key=lambda record: record.duration_ms,
             default=None,
         )
+
+    def level_label(self, level: int | None) -> str:
+        """Name a pyramid level as users see it: dataset path and voxel size."""
+        if level is None:
+            return "no level"
+        multiscales = self.ome_zarr_metadata.multiscales
+        dataset = multiscales.datasets[level]
+        step, _origin = spatial_transform_angstrom(multiscales, dataset)
+        size = min(step)
+        if size >= 10_000:
+            voxel = f"{size / 10_000:.3g} µm"
+        elif size >= 10:
+            voxel = f"{size / 10:.3g} nm"
+        else:
+            voxel = f"{size:.3g} Å"
+        return f"level {dataset.path} ({voxel} voxels)"
+
+    def stream_status_message(self) -> str:
+        """One status line covering every channel's stream."""
+        controllers = self.controllers
+        phases = {controller.phase for controller in controllers}
+        if "failed" in phases:
+            return f"{self.name}: streaming failed, see the log"
+        if not controllers or phases == {"starting"}:
+            return f"{self.name}: fetching a coarse overview…"
+        if "planning" in phases:
+            return f"{self.name}: choosing the detail to load for this view…"
+        loading = [controller for controller in controllers if controller.phase == "loading"]
+        if loading:
+            statuses = [controller.last_status for controller in loading if controller.last_status is not None]
+            wanted = sum(status.wanted for status in statuses)
+            # Status.resident counts every cached block, including ones kept from
+            # the previous view; progress is the fraction of this view's blocks done.
+            done = sum(round(status.progress * status.wanted) for status in statuses)
+            mib = sum(status.bytes_read for status in statuses) / 1024**2
+            levels = [controller.planned_level for controller in loading if controller.planned_level is not None]
+            label = self.level_label(min(levels) if levels else None)
+            if not wanted:
+                return f"{self.name}: loading {label}…"
+            return (
+                f"{self.name}: loading {label} — {done}/{wanted} blocks "
+                f"({100 * done / wanted:.0f}%), {mib:.1f} MiB read"
+            )
+        if phases == {"out of view"}:
+            return f"{self.name}: not in view"
+        shown = [
+            controller.target.current_window.level
+            for controller in controllers
+            if controller.target.current_window is not None
+        ]
+        return f"{self.name}: showing {self.level_label(min(shown) if shown else None)}, loading complete"
+
+    def report_stream_status(self) -> None:
+        """Show streaming progress in the status line, at most a few times a second."""
+        message = self.stream_status_message()
+        now = perf_counter()
+        if message == self._status_message:
+            return
+        busy = message.endswith("…") or " — " in message
+        if busy and self._status_message is not None and now - self._status_time < 0.25:
+            return
+        self._status_message, self._status_time = message, now
+        logger = getattr(self.session, "logger", None)
+        if logger is not None:
+            # Keep "in progress" messages up until replaced; let the final one fade.
+            logger.status(message, blank_after=0 if busy else 15)
 
     def present_lodstone_level(self, level: int) -> None:
         candidates = []

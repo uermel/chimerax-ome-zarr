@@ -14,6 +14,8 @@ from src.lodstone_adapter import (
     ChimeraXVolumeTarget,
     LodstoneVolumeController,
     LodstoneZarrModel,
+    _pyramid_in_view,
+    context_level_count,
     source_from_group,
 )
 from src.map_data.ome_metadata import (
@@ -295,6 +297,145 @@ def test_lodstone_source_preserves_axes_chunks_and_angstrom_transforms(zarr_form
     # Angstrom world coordinates at this boundary.
     np.testing.assert_allclose(np.diag(level.voxel_to_world), (1, 20, 30, 40, 1))
     np.testing.assert_allclose(level.voxel_to_world[:-1, -1], (0, 50, 60, 70))
+
+
+def test_lodstone_bounds_span_finest_level_when_coarsest_is_one_voxel(monkeypatch):
+    # Deep pyramids end in a 1x1x1 level. Bounds built from it have zero size,
+    # so ChimeraX would fit the camera onto a point inside the data.
+    group, _data = _make_image(2, ["space", "space", "space"], (8, 12, 16))
+    _add_coarse_level(group, 2, np.zeros((1, 1, 1), dtype=np.uint16), [8, 12, 16])
+    metadata = parse_ome_zarr_metadata(group)
+    source = source_from_group(group, metadata)
+    assert source.pyramid.levels[-1].shape == (1, 1, 1)
+
+    class Grid:
+        def __init__(self, matrix, *, origin, step, name):
+            self.matrix, self.origin, self.step, self.name = matrix, origin, step, name
+
+    class Volume:
+        def __init__(self, grid, session):
+            self.grid, self.session, self.display = grid, session, False
+
+        def update_drawings(self):
+            pass
+
+    monkeypatch.setattr("src.lodstone_adapter.ArrayGridData", Grid)
+    monkeypatch.setattr(
+        "src.lodstone_adapter.volume_from_grid_data",
+        lambda grid, session, **_kwargs: Volume(grid, session),
+    )
+    session = type("Session", (), {"main_view": type("MainView", (), {"redraw_needed": False})()})()
+    owner = type("Owner", (), {"session": session, "add": lambda self, models: None})()
+
+    target = ChimeraXVolumeTarget(
+        owner,
+        source,
+        metadata,
+        (0, 1, 2),
+        name="deep",
+        channel_index=0,
+        time_index=0,
+        gpu_budget=1024**2,
+    )
+
+    bounds_grid = target._bounds_resource[1]
+    finest_step, finest_origin = spatial_transform_angstrom(metadata.multiscales, metadata.multiscales.datasets[0])
+    assert bounds_grid.matrix.shape == (2, 2, 2)
+    assert bounds_grid.origin == pytest.approx(tuple(reversed(finest_origin)))
+    # Two grid points spanning the first to last finest-level voxel centers (x, y, z).
+    assert bounds_grid.step == pytest.approx(
+        tuple((size - 1) * step for size, step in zip((16, 12, 8), reversed(finest_step), strict=True)),
+    )
+
+
+def test_lodstone_context_ends_at_first_level_that_fits_the_budget():
+    # z, y, x levels of a deep pyramid; the tail shrinks to a single voxel.
+    shapes = [(1024, 2048, 2048), (512, 1024, 1024), (256, 512, 512), (128, 256, 256), (2, 4, 4), (1, 1, 1)]
+    arrays = [type("A", (), {"shape": shape, "dtype": np.dtype(np.uint8)})() for shape in shapes]
+    # 256x512x512 bytes = 64 MiB fits exactly; nothing coarser is streamed.
+    assert context_level_count(arrays, (0, 1, 2), max_extent=512, max_bytes=64 * 1024**2) == 3
+    # A tighter byte budget moves the context one level coarser.
+    assert context_level_count(arrays, (0, 1, 2), max_extent=512, max_bytes=8 * 1024**2) == 4
+    # When no level fits, every level is kept.
+    assert context_level_count(arrays[:2], (0, 1, 2), max_extent=512, max_bytes=64 * 1024**2) == 2
+
+    group, _data = _make_image(2, ["space", "space", "space"], (8, 12, 16))
+    _add_coarse_level(group, 2, np.zeros((1, 1, 1), dtype=np.uint16), [8, 12, 16])
+    assert len(source_from_group(group).pyramid.levels) == 2
+    limited = source_from_group(group, context_limits=(16, 1024**2))
+    assert [level.shape for level in limited.pyramid.levels] == [(8, 12, 16)]
+
+
+def test_lodstone_planning_skips_views_that_cannot_see_the_image():
+    group, _data = _make_image(2, ["space", "space", "space"], (8, 12, 16))
+    pyramid = source_from_group(group).pyramid
+
+    level = pyramid.levels[0]
+    extent_z, extent_y, extent_x = np.asarray(level.shape) * np.diag(level.voxel_to_world)[:3]
+
+    def view(offset_x):
+        # Orthographic clip transform for local (z, y, x) coordinates: the image
+        # spans clip x in [-offset_x, 1 - offset_x], y in [0, 1], depth in [0, 1].
+        world_to_clip = np.array(
+            [
+                [0, 0, 1 / extent_x, -offset_x],
+                [0, 1 / extent_y, 0, 0],
+                [1 / extent_z, 0, 0, 0],
+                [0, 0, 0, 1],
+            ],
+            dtype=np.float64,
+        )
+        return View(
+            displayed_axes=(0, 1, 2),
+            index=(None, None, None),
+            viewport=(100, 100),
+            world_to_clip=world_to_clip,
+        )
+
+    assert _pyramid_in_view(pyramid, view(0.0))
+    assert _pyramid_in_view(pyramid, view(1.5))  # partly visible
+    assert not _pyramid_in_view(pyramid, view(3.0))  # entirely to one side
+
+
+def test_lodstone_status_line_reports_planning_progress_and_completion():
+    from types import SimpleNamespace
+
+    def controller(phase, *, wanted=0, done=0, resident=0, read=0, level=None, shown=None):
+        progress = done / wanted if wanted else 1.0
+        status = (
+            None
+            if phase in {"starting", "planning"}
+            else SimpleNamespace(wanted=wanted, resident=resident, progress=progress, bytes_read=read)
+        )
+        window = None if shown is None else SimpleNamespace(level=shown)
+        return SimpleNamespace(
+            phase=phase,
+            last_status=status,
+            planned_level=level,
+            target=SimpleNamespace(current_window=window),
+        )
+
+    def message(*controllers):
+        model = SimpleNamespace(name="cell", controllers=list(controllers), level_label=lambda level: f"level s{level}")
+        return LodstoneZarrModel.stream_status_message(model)
+
+    assert message(controller("starting")) == "cell: fetching a coarse overview…"
+    assert message(controller("planning"), controller("complete", shown=3)) == (
+        "cell: choosing the detail to load for this view…"
+    )
+    assert (
+        message(
+            # resident includes blocks kept from the previous view; it must not inflate progress
+            controller("loading", wanted=60, done=15, resident=90, read=2 * 1024**2, level=2),
+            controller("loading", wanted=40, done=15, resident=70, read=1024**2, level=2),
+        )
+        == "cell: loading level s2 — 30/100 blocks (30%), 3.0 MiB read"
+    )
+    assert message(controller("complete", shown=2), controller("complete", shown=2)) == (
+        "cell: showing level s2, loading complete"
+    )
+    assert message(controller("out of view")) == "cell: not in view"
+    assert message(controller("failed"), controller("complete", shown=1)) == "cell: streaming failed, see the log"
 
 
 def test_lodstone_target_uses_offset_bounded_resident_window(monkeypatch):
