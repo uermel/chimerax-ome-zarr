@@ -416,7 +416,11 @@ def test_lodstone_status_line_reports_planning_progress_and_completion():
         )
 
     def message(*controllers):
-        model = SimpleNamespace(name="cell", controllers=list(controllers), level_label=lambda level: f"level s{level}")
+        model = SimpleNamespace(
+            status_title="cell",
+            controllers=list(controllers),
+            level_label=lambda level: f"level s{level}",
+        )
         return LodstoneZarrModel.stream_status_message(model)
 
     assert message(controller("starting")) == "cell: fetching a coarse overview…"
@@ -749,6 +753,57 @@ def test_lodstone_snapshot_is_immutable_and_upload_bounded():
     assert bounded_region.start != region.start
     with pytest.raises(ValueError):
         snapshot[...] = 2
+
+
+def _slice_pyramid():
+    from types import SimpleNamespace
+
+    def level(scale, offset, shape):
+        transform = np.diag([scale, scale, scale, 1.0])
+        transform[:3, 3] = offset
+        return SimpleNamespace(voxel_to_world=transform, shape=shape)
+
+    # Level 1 halves level 0, with OME's half-voxel offset between centers.
+    return SimpleNamespace(levels=[level(1.0, 0.0, (16, 16, 16)), level(2.0, 0.5, (8, 8, 8))])
+
+
+def test_lodstone_slice_snapshot_keeps_only_the_selected_plane():
+    # Overview tiles span whole chunks along the hidden axis. Drawn opaque,
+    # the extra planes of a coarse context window would hide the detail plane.
+    from types import SimpleNamespace
+
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target.source = SimpleNamespace(pyramid=_slice_pyramid())
+    target.displayed_axes = (0, 1, 2)
+    target.slice_axis = 0
+    target.slice_index = 9
+    target.max_focus_dimension = 64
+    target.snapshot_budget = target.upload_budget = 1024**2
+    region = Region((0, 0, 0), (8, 8, 8))
+    planes = np.broadcast_to(np.arange(8, dtype=np.uint8)[:, None, None], region.shape).copy()
+    window = ResidentWindow(1, region, planes, np.eye(4))
+
+    snapshot, bounded_region = target._bounded_snapshot(window)
+
+    # Finest plane 9 lies at world 9, nearest level-1 plane (9 - 0.5) / 2 = 4.25.
+    assert snapshot.shape == (1, 8, 8)
+    assert np.all(snapshot == 4)
+    assert bounded_region == Region((4, 0, 0), (5, 8, 8))
+
+
+def test_lodstone_slice_view_is_planned_at_the_plane_depth():
+    from types import SimpleNamespace
+
+    controller = LodstoneVolumeController.__new__(LodstoneVolumeController)
+    controller.source = SimpleNamespace(pyramid=_slice_pyramid())
+    controller.index = (9, None, None)
+    assert controller._plane_world_position(0) == pytest.approx(9.0)
+
+    controller._signature = controller._active_coverage = "previous"
+    controller.set_index((10, None, None))
+    assert controller.index == (10, None, None)
+    # A new plane must replan although the camera has not moved.
+    assert controller._signature is None and controller._active_coverage is None
 
 
 def test_chimerax_dispatcher_runs_one_callback_per_graphics_cycle():

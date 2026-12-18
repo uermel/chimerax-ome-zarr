@@ -30,7 +30,7 @@ class OMEZarrOpenerInfo(OpenerInfo):
 
     @property
     def open_args(self) -> Dict[str, Any]:
-        from chimerax.core.commands import BoolArg, ListOf, NonNegativeIntArg, StringArg
+        from chimerax.core.commands import BoolArg, EnumOf, ListOf, NonNegativeIntArg, StringArg
 
         return {
             "scales": ListOf(StringArg),
@@ -38,6 +38,8 @@ class OMEZarrOpenerInfo(OpenerInfo):
             "read_ahead": NonNegativeIntArg,
             "streaming": BoolArg,
             "time": NonNegativeIntArg,
+            "plane": EnumOf(("x", "y", "z")),
+            "plane_index": NonNegativeIntArg,
         }
 
 
@@ -61,7 +63,7 @@ class NGFFFetcherInfo(FetcherInfo):
 
     @property
     def fetch_args(self) -> Dict[str, Any]:
-        from chimerax.core.commands import BoolArg, ListOf, NonNegativeIntArg, StringArg
+        from chimerax.core.commands import BoolArg, EnumOf, ListOf, NonNegativeIntArg, StringArg
 
         return {
             "scales": ListOf(StringArg),
@@ -69,4 +71,6 @@ class NGFFFetcherInfo(FetcherInfo):
             "read_ahead": NonNegativeIntArg,
             "streaming": BoolArg,
             "time": NonNegativeIntArg,
+            "plane": EnumOf(("x", "y", "z")),
+            "plane_index": NonNegativeIntArg,
         }

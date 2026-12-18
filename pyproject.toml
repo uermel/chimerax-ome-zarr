@@ -67,6 +67,10 @@ type = "open"
 name = "ngff"
 type = "fetch"
 
+[chimerax.command."omezarr plane"]
+category = "Volume Data"
+description = "Move streamed OME-Zarr slices to another plane"
+
 [chimerax.package-data]
 "src/docs/user/" = ["*.html"]
 "src/docs/user/commands/" = ["*.html"]

@@ -41,6 +41,11 @@ DEFAULT_GPU_BUDGET = 256 * 1024**2
 DEFAULT_SNAPSHOT_BUDGET = 64 * 1024**2
 DEFAULT_UPLOAD_BUDGET = 64 * 1024**2
 DEFAULT_MAX_FOCUS_DIMENSION = 512
+# A single plane is cheap to draw, so a slice can use a window as large as the
+# screen; 3-D rendering cost grows with the cube of the focus extent.
+DEFAULT_MAX_SLICE_DIMENSION = 2048
+SLICE_BLOCK_EXTENT = 256
+SLICE_CONTRAST_PERCENTILES = (0.5, 99.5)
 CAMERA_DEBOUNCE_MS = 180
 LOD_HYSTERESIS = 0.2
 MAX_INITIAL_VOXEL_FOOTPRINT = 4.0
@@ -220,6 +225,9 @@ class ChimeraXDispatcher:
 class ChimeraXVolumeTarget:
     """Render bounded Lodstone resident windows as ChimeraX volumes."""
 
+    slice_axis: int | None = None
+    slice_index: int | None = None
+
     def __init__(
         self,
         owner,
@@ -234,6 +242,8 @@ class ChimeraXVolumeTarget:
         snapshot_budget: int = DEFAULT_SNAPSHOT_BUDGET,
         upload_budget: int = DEFAULT_UPLOAD_BUDGET,
         max_focus_dimension: int = DEFAULT_MAX_FOCUS_DIMENSION,
+        slice_axis: int | None = None,
+        slice_index: int | None = None,
     ) -> None:
         self.owner = owner
         self.session = owner.session
@@ -251,6 +261,13 @@ class ChimeraXVolumeTarget:
             self.snapshot_budget,
             self.upload_budget,
         )
+        # Slice mode streams one plane: ``slice_axis`` is the data axis held
+        # at ``slice_index`` (a finest-level index). Windows keep that axis
+        # with length one, so each volume is drawn at the plane's depth.
+        self.slice_axis = slice_axis
+        self.slice_index = slice_index
+        if slice_axis is not None and max_focus_dimension == DEFAULT_MAX_FOCUS_DIMENSION:
+            max_focus_dimension = DEFAULT_MAX_SLICE_DIMENSION
         self.max_focus_dimension = int(max_focus_dimension)
         self.max_texture_extent = self._maximum_texture_extent()
         dtypes = [
@@ -297,7 +314,7 @@ class ChimeraXVolumeTarget:
             kind="dense",
             # Logical focus blocks remain small while Stream's native-chunk
             # cache coalesces the larger underlying Zarr chunk reads.
-            block_shape=(64, 128, 128),
+            block_shape=(64, 128, 128) if self.slice_axis is None else (SLICE_BLOCK_EXTENT,) * 2,
             mixed_lod=True,
             memory_limit=min(
                 self.gpu_budget,
@@ -429,7 +446,12 @@ class ChimeraXVolumeTarget:
                 started = perf_counter()
                 array, region = self._bounded_snapshot(window)
                 value_range = None
-                if array.size:
+                if array.size and self.slice_axis is not None:
+                    # A slice is shown as an opaque grayscale image; clip the
+                    # extreme values so a few outliers do not flatten contrast.
+                    low, high = np.percentile(array, SLICE_CONTRAST_PERCENTILES)
+                    value_range = (float(low), float(high))
+                elif array.size:
                     value_range = (float(np.min(array)), float(np.max(array)))
                 transform = np.array(window.transform, copy=True)
                 transform.setflags(write=False)
@@ -598,9 +620,39 @@ class ChimeraXVolumeTarget:
                 f"channel {self.channel_index}, reason {reason}",
             )
 
-    def _bounded_snapshot(self, window: ResidentWindow) -> tuple[np.ndarray, Region]:
+    def _slice_plane(self, level: int) -> int:
+        """Index at ``level`` of the plane nearest the finest-level slice."""
+        finest = np.asarray(self.source.pyramid.levels[0].voxel_to_world, dtype=np.float64)
+        coarse = np.asarray(self.source.pyramid.levels[level].voxel_to_world, dtype=np.float64)
+        point = np.zeros(finest.shape[0], dtype=np.float64)
+        point[self.slice_axis] = self.slice_index
+        point[-1] = 1.0
+        mapped = np.linalg.solve(coarse, finest @ point)[self.slice_axis]
+        size = self.source.pyramid.levels[level].shape[self.slice_axis]
+        return min(max(math.floor(float(mapped) + 0.5), 0), size - 1)
+
+    def _spatial_window(self, window: ResidentWindow) -> tuple[np.ndarray, list[int]]:
+        """Spatial view of a window and its start, cut to the plane in slice mode.
+
+        Lodstone's overview tiles span whole native chunks along hidden axes,
+        so a slice's coarse context window can be many planes thick. Drawn as
+        an opaque stack, its near planes would hide the streamed detail plane.
+        """
         selection = tuple(slice(None) if axis in self.displayed_axes else 0 for axis in range(window.region.ndim))
         spatial = window.data[selection]
+        start = [window.region.start[axis] for axis in self.displayed_axes]
+        if self.slice_axis is not None:
+            position = self.displayed_axes.index(self.slice_axis)
+            offset = self._slice_plane(window.level) - start[position]
+            offset = min(max(offset, 0), spatial.shape[position] - 1)
+            cut = [slice(None)] * spatial.ndim
+            cut[position] = slice(offset, offset + 1)
+            spatial = spatial[tuple(cut)]
+            start[position] += offset
+        return spatial, start
+
+    def _bounded_snapshot(self, window: ResidentWindow) -> tuple[np.ndarray, Region]:
+        spatial, spatial_start = self._spatial_window(window)
         shape = [min(int(size), self.max_focus_dimension) for size in spatial.shape]
         byte_limit = min(self.snapshot_budget, self.upload_budget)
         while int(np.prod(shape)) * spatial.dtype.itemsize > byte_limit:
@@ -613,7 +665,7 @@ class ChimeraXVolumeTarget:
         region_start = list(window.region.start)
         region_stop = list(window.region.stop)
         for spatial_axis, data_axis in enumerate(self.displayed_axes):
-            region_start[data_axis] += starts[spatial_axis]
+            region_start[data_axis] = spatial_start[spatial_axis] + starts[spatial_axis]
             region_stop[data_axis] = region_start[data_axis] + shape[spatial_axis]
         return snapshot, Region(tuple(region_start), tuple(region_stop))
 
@@ -677,25 +729,26 @@ class ChimeraXVolumeTarget:
     def _ensure_window(self, window: ResidentWindow):
         if window in self.resources:
             return self.resources[window]
-        selection = tuple(slice(None) if axis in self.displayed_axes else 0 for axis in range(window.region.ndim))
-        buffer = window.data[selection]
-        spatial_start = tuple(window.region.start[axis] for axis in self.displayed_axes)
-        resource = self._create_volume(buffer, window.level, spatial_start)
+        buffer, spatial_start = self._spatial_window(window)
+        resource = self._create_volume(buffer, window.level, tuple(spatial_start))
         self.resources[window] = resource
         return resource
 
     def _create_bounds_volume(self, level: int):
         info = self.source.pyramid.levels[level]
-        full_shape = tuple(info.shape[axis] for axis in self.displayed_axes)
+        full_shape = tuple(1 if axis == self.slice_axis else info.shape[axis] for axis in self.displayed_axes)
         shape = tuple(min(size, 2) for size in full_shape)
         step_scale = tuple(
             (full_size - 1) / (size - 1) if size > 1 else 1.0 for full_size, size in zip(full_shape, shape, strict=True)
         )
+        # In slice mode the placeholder is the plane itself, so the camera
+        # fits the slice instead of the whole volume.
+        start = tuple(self.slice_index if axis == self.slice_axis else 0 for axis in self.displayed_axes)
         dtype = self.resident.dtypes[level]
         resource = self._create_volume(
             np.zeros(shape, dtype=dtype),
             level,
-            (0,) * len(shape),
+            start,
             step_scale=step_scale,
         )
         # Outline the data's extent until the first streamed level replaces
@@ -1074,7 +1127,15 @@ class ChimeraXVolumeTarget:
                     ],
                 )
         elif value_range is not None and value_range[1] > value_range[0]:
-            volume.set_parameters(image_levels=[(value_range[0], 0.0), (value_range[1], 1.0)])
+            if self.slice_axis is None:
+                volume.set_parameters(image_levels=[(value_range[0], 0.0), (value_range[1], 1.0)])
+            else:
+                # Constant full brightness with a black-to-white ramp keeps the
+                # plane opaque, like a conventional electron micrograph.
+                volume.set_parameters(
+                    image_levels=[(value_range[0], 1.0), (value_range[1], 1.0)],
+                    image_colors=[(0.0, 0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0)],
+                )
         state = self._capture_display_state(volume)
         if state is not None:
             self._display_state = state
@@ -1404,12 +1465,18 @@ class LodstoneVolumeController:
         clip_from_scene = projection.T @ scene_to_camera
 
         # Lodstone coordinates are ordered like displayed OME axes (normally
-        # Z,Y,X), whereas ChimeraX scene coordinates are X,Y,Z.
+        # Z,Y,X), whereas ChimeraX scene coordinates are X,Y,Z. A slice view
+        # displays two of the target's spatial axes; its third Lodstone
+        # coordinate is zero, which maps to the plane's depth.
+        spatial = self.target.displayed_axes
         xyz_from_local = np.eye(4, dtype=np.float64)
         xyz_from_local[:3, :3] = 0
-        for local_axis in range(len(self.displayed_axes)):
-            xyz_axis = len(self.displayed_axes) - 1 - local_axis
+        for local_axis, data_axis in enumerate(self.displayed_axes):
+            xyz_axis = len(spatial) - 1 - spatial.index(data_axis)
             xyz_from_local[xyz_axis, local_axis] = 1
+        for xyz_axis, data_axis in enumerate(reversed(spatial)):
+            if data_axis not in self.displayed_axes:
+                xyz_from_local[xyz_axis, 3] = self._plane_world_position(data_axis)
 
         scene_from_xyz = _homogeneous_place(self.owner.scene_position)
         world_to_clip = clip_from_scene @ scene_from_xyz @ xyz_from_local
@@ -1442,6 +1509,22 @@ class LodstoneVolumeController:
         )
         return view, signature
 
+    def _plane_world_position(self, data_axis: int) -> float:
+        """World coordinate of the finest-level voxel center at the hidden index."""
+        finest = self.source.pyramid.levels[0]
+        point = np.array([0.0 if value is None else float(value) for value in self.index] + [1.0])
+        return float((np.asarray(finest.voxel_to_world, dtype=np.float64) @ point)[data_axis])
+
+    def set_index(self, index) -> None:
+        """Select other hidden-axis positions, such as a new slice plane."""
+        index = tuple(index)
+        if index == self.index:
+            return
+        self.index = index
+        # Force a new plan on the next frame even though the camera is still.
+        self._signature = None
+        self._active_coverage = None
+
     def close(self) -> None:
         if self._debounce_timer is not None:
             self._debounce_timer.stop()
@@ -1465,6 +1548,8 @@ class LodstoneZarrModel(Model):
         *,
         gpu_budget: int = DEFAULT_GPU_BUDGET,
         time_index: int | None = None,
+        plane: str | None = None,
+        plane_index: int | None = None,
     ) -> None:
         super().__init__(name, session)
         self.dispatcher = None
@@ -1497,6 +1582,27 @@ class LodstoneZarrModel(Model):
                 f"time {selected_time} is outside the available range 0-{time_count - 1}.",
             )
 
+        self.slice_axis = None
+        self.slice_index = None
+        stream_axes = displayed_axes
+        if plane is None and plane_index is not None:
+            raise OMEZarrFormatError("planeIndex requires the plane option, for example 'plane z'.")
+        if plane is not None:
+            names = [axis.name.lower() for axis in multiscales.axes]
+            if plane.lower() not in names or names.index(plane.lower()) not in displayed_axes:
+                spatial_names = ", ".join(names[axis] for axis in displayed_axes)
+                raise OMEZarrFormatError(f"plane must name a spatial axis ({spatial_names}), not '{plane}'.")
+            if len(displayed_axes) != 3:
+                raise OMEZarrFormatError("the plane option needs a 3-D image.")
+            self.slice_axis = names.index(plane.lower())
+            size = finest_shape[self.slice_axis]
+            self.slice_index = size // 2 if plane_index is None else plane_index
+            if not 0 <= self.slice_index < size:
+                raise OMEZarrFormatError(
+                    f"planeIndex {self.slice_index} is outside the available range 0-{size - 1}.",
+                )
+            stream_axes = tuple(axis for axis in displayed_axes if axis != self.slice_axis)
+
         self.dispatcher = ChimeraXDispatcher(session)
         self.runtime = Runtime(compute_workers=2)
         for channel_index in range(channel_count):
@@ -1505,6 +1611,8 @@ class LodstoneZarrModel(Model):
                 index[time_axis] = selected_time
             if channel_axis is not None:
                 index[channel_axis] = channel_index
+            if self.slice_axis is not None:
+                index[self.slice_axis] = self.slice_index
             target = ChimeraXVolumeTarget(
                 self,
                 self.source,
@@ -1514,6 +1622,8 @@ class LodstoneZarrModel(Model):
                 channel_index=channel_index,
                 time_index=selected_time,
                 gpu_budget=gpu_budget,
+                slice_axis=self.slice_axis,
+                slice_index=self.slice_index,
             )
             self.controllers.append(
                 LodstoneVolumeController(
@@ -1521,11 +1631,33 @@ class LodstoneZarrModel(Model):
                     self.source,
                     target,
                     index,
-                    displayed_axes,
+                    stream_axes,
                     self.dispatcher,
                 ),
             )
         self.report_stream_status()
+
+    @property
+    def plane_count(self) -> int | None:
+        """Number of finest-level planes along the slice axis, if slicing."""
+        if self.slice_axis is None:
+            return None
+        return int(self.source.pyramid.levels[0].shape[self.slice_axis])
+
+    def set_plane(self, index: int) -> None:
+        """Move a slice-mode model to another finest-level plane and stream it."""
+        if self.slice_axis is None:
+            raise ValueError(f"{self.name} was not opened as a slice; open it with 'plane z'.")
+        index = min(max(int(index), 0), self.plane_count - 1)
+        if index == self.slice_index:
+            return
+        self.slice_index = index
+        for controller in self.controllers:
+            controller.target.slice_index = index
+            selection = list(controller.index)
+            selection[self.slice_axis] = index
+            controller.set_index(selection)
+        self.session.main_view.redraw_needed = True
 
     @property
     def scales(self):
@@ -1566,16 +1698,25 @@ class LodstoneZarrModel(Model):
             voxel = f"{size:.3g} Å"
         return f"level {dataset.path} ({voxel} voxels)"
 
+    @property
+    def status_title(self) -> str:
+        """Model name, plus the plane position for a slice."""
+        if self.slice_axis is None:
+            return self.name
+        axis = self.ome_zarr_metadata.multiscales.axes[self.slice_axis].name
+        return f"{self.name} {axis}={self.slice_index}"
+
     def stream_status_message(self) -> str:
         """One status line covering every channel's stream."""
+        name = self.status_title
         controllers = self.controllers
         phases = {controller.phase for controller in controllers}
         if "failed" in phases:
-            return f"{self.name}: streaming failed, see the log"
+            return f"{name}: streaming failed, see the log"
         if not controllers or phases == {"starting"}:
-            return f"{self.name}: fetching a coarse overview…"
+            return f"{name}: fetching a coarse overview…"
         if "planning" in phases:
-            return f"{self.name}: choosing the detail to load for this view…"
+            return f"{name}: choosing the detail to load for this view…"
         loading = [controller for controller in controllers if controller.phase == "loading"]
         if loading:
             statuses = [controller.last_status for controller in loading if controller.last_status is not None]
@@ -1587,19 +1728,16 @@ class LodstoneZarrModel(Model):
             levels = [controller.planned_level for controller in loading if controller.planned_level is not None]
             label = self.level_label(min(levels) if levels else None)
             if not wanted:
-                return f"{self.name}: loading {label}…"
-            return (
-                f"{self.name}: loading {label} — {done}/{wanted} blocks "
-                f"({100 * done / wanted:.0f}%), {mib:.1f} MiB read"
-            )
+                return f"{name}: loading {label}…"
+            return f"{name}: loading {label} — {done}/{wanted} blocks ({100 * done / wanted:.0f}%), {mib:.1f} MiB read"
         if phases == {"out of view"}:
-            return f"{self.name}: not in view"
+            return f"{name}: not in view"
         shown = [
             controller.target.current_window.level
             for controller in controllers
             if controller.target.current_window is not None
         ]
-        return f"{self.name}: showing {self.level_label(min(shown) if shown else None)}, loading complete"
+        return f"{name}: showing {self.level_label(min(shown) if shown else None)}, loading complete"
 
     def report_stream_status(self) -> None:
         """Show streaming progress in the status line, at most a few times a second."""
