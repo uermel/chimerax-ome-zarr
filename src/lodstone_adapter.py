@@ -6,7 +6,7 @@ import math
 from collections import deque
 from collections.abc import Collection, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from threading import Lock
 from time import perf_counter
@@ -47,6 +47,10 @@ DEFAULT_MAX_SLICE_DIMENSION = 2048
 SLICE_BLOCK_EXTENT = 256
 BOUNDS_SAMPLES = 64
 SLICE_CONTRAST_PERCENTILES = (0.5, 99.5)
+# While a level streams in, republish its partially filled window (unloaded
+# parts hold upsampled coarser data) so detail appears block by block.
+SLICE_PROGRESS_INTERVAL_S = 0.25
+VOLUME_PROGRESS_INTERVAL_S = 1.0
 CAMERA_DEBOUNCE_MS = 180
 LOD_HYSTERESIS = 0.2
 MAX_INITIAL_VOXEL_FOOTPRINT = 4.0
@@ -228,6 +232,9 @@ class ChimeraXVolumeTarget:
 
     slice_axis: int | None = None
     slice_index: int | None = None
+    _progress_time = 0.0
+    _slice_facing = 1
+    _desired_counts: dict[int, int] = {}
 
     def __init__(
         self,
@@ -300,6 +307,7 @@ class ChimeraXVolumeTarget:
         self._masked_focus = None
         self._display_state = None
         self._synchronizing_display = False
+        self._progress_time = 0.0
 
         # Establish bounds before the first camera-driven plan. This lets the
         # normal ChimeraX open/view logic position the camera around the data.
@@ -367,6 +375,10 @@ class ChimeraXVolumeTarget:
             "cpu",
         )
         desired = plan.desired or plan.wanted
+        counts = {}
+        for tile in desired:
+            counts[tile.level] = counts.get(tile.level, 0) + 1
+        self._desired_counts = counts
         return PreparedResidency(
             transition,
             frozenset(tile.key for tile in desired),
@@ -380,7 +392,8 @@ class ChimeraXVolumeTarget:
             return None
         transition = prepared.transition
         for window in transition.retired:
-            if window is self.current_window:
+            if self._is_front_window(window):
+                # Keep what is on screen until a replacement is shown.
                 self._deferred_retired.add(window)
             else:
                 self._retire_window(window)
@@ -434,6 +447,7 @@ class ChimeraXVolumeTarget:
             "stream-update",
             "graphics",
         )
+        self._publish_progress(changes)
 
     def stage_phase(self, view, plan, phase: int):
         request_epoch, reason = self._context(plan)
@@ -446,14 +460,7 @@ class ChimeraXVolumeTarget:
                     continue
                 started = perf_counter()
                 array, region = self._bounded_snapshot(window)
-                value_range = None
-                if array.size and self.slice_axis is not None:
-                    # A slice is shown as an opaque grayscale image; clip the
-                    # extreme values so a few outliers do not flatten contrast.
-                    low, high = np.percentile(array, SLICE_CONTRAST_PERCENTILES)
-                    value_range = (float(low), float(high))
-                elif array.size:
-                    value_range = (float(np.min(array)), float(np.max(array)))
+                value_range = self._value_range(array)
                 transform = np.array(window.transform, copy=True)
                 transform.setflags(write=False)
                 publications.append(
@@ -481,6 +488,68 @@ class ChimeraXVolumeTarget:
                     "cpu",
                 )
         return tuple(publications)
+
+    def _value_range(self, array: np.ndarray) -> tuple[float, float] | None:
+        if not array.size:
+            return None
+        if self.slice_axis is None:
+            return (float(np.min(array)), float(np.max(array)))
+        # A slice is shown as an opaque grayscale image; clip the extreme
+        # values so a few outliers do not flatten contrast. Zero marks masked
+        # or missing samples, so it does not count toward the contrast.
+        values = array[array != 0]
+        if not values.size:
+            return None
+        low, high = np.percentile(values, SLICE_CONTRAST_PERCENTILES)
+        return (float(low), float(high))
+
+    def _publish_progress(self, changes) -> None:
+        """Show a streaming level's partially loaded window, at a bounded rate."""
+        level = self._planned_target_level
+        if level is None or getattr(self.owner, "deleted", False):
+            return
+        now = perf_counter()
+        interval = SLICE_PROGRESS_INTERVAL_S if self.slice_axis is not None else VOLUME_PROGRESS_INTERVAL_S
+        if now - self._progress_time < interval:
+            return
+        with self.resident.lock:
+            window = self.resident.windows.get(level)
+            if window is None or not window.key_regions or all(change.window is not window for change in changes):
+                return
+            if len(window.key_regions) >= self._desired_counts.get(level, 0):
+                # Fully loaded: phase completion publishes the final window.
+                return
+            array, region = self._bounded_snapshot(window)
+            transform = np.array(window.transform, copy=True)
+        transform.setflags(write=False)
+        self._progress_time = now
+        resource = self.resources.get(window)
+        previous = None if resource is None else self._publication_context.get(resource[2])
+        if previous is not None and not resource[2].deleted and previous.region == region:
+            # Same window and extent as the last publication: refresh the
+            # texture in place instead of building another volume.
+            _array, grid, volume = resource
+            grid.array = array
+            values_changed = getattr(grid, "values_changed", None)
+            if values_changed is not None:
+                values_changed()
+            self.resources[window] = (array, grid, volume)
+            self._publication_context[volume] = replace(previous, array=array, bytes=array.nbytes)
+            self.redraw()
+            return
+        publication = PreparedPublication(
+            request_epoch=self._current_request_epoch,
+            channel=self.channel_index,
+            level=level,
+            region=region,
+            array=array,
+            transform=transform,
+            coverage=None,
+            bytes=array.nbytes,
+            value_range=self._value_range(array),
+            reason="progress",
+        )
+        self.phase_complete(None, None, None, (publication,))
 
     def phase_complete(self, view, plan, phase: int, publications) -> None:
         for publication in publications:
@@ -632,6 +701,41 @@ class ChimeraXVolumeTarget:
         size = self.source.pyramid.levels[level].shape[self.slice_axis]
         return min(max(math.floor(float(mapped) + 0.5), 0), size - 1)
 
+    def _place_slice_volume(self, volume, level: int) -> None:
+        """Set a slice volume slightly behind finer levels, as seen by the camera.
+
+        Coplanar planes would fight over depth: the coarse context's masked,
+        transparent samples still claim depth and hide the detail plane. Half
+        a finest voxel per level, away from the camera, orders the levels
+        without visibly changing their scale.
+        """
+        from chimerax.geometry import translation
+
+        finest = np.asarray(self.source.pyramid.levels[0].voxel_to_world, dtype=np.float64)
+        step = abs(float(finest[self.slice_axis, self.slice_axis]))
+        offset = [0.0, 0.0, 0.0]
+        offset[len(self.displayed_axes) - 1 - self.displayed_axes.index(self.slice_axis)] = (
+            -self._slice_facing * level * 0.5 * step
+        )
+        volume.position = translation(offset)
+
+    def set_slice_facing(self, facing: int) -> None:
+        """Record which side of the slice the camera is on (+1 or -1) and reorder."""
+        if facing == self._slice_facing:
+            return
+        self._slice_facing = facing
+        for window, (_array, _grid, volume) in tuple(self.resources.items()):
+            if not volume.deleted:
+                self._place_slice_volume(volume, window.level)
+
+    def _slice_depth(self) -> float:
+        """World coordinate (Angstrom) of the finest-level slice plane."""
+        finest = np.asarray(self.source.pyramid.levels[0].voxel_to_world, dtype=np.float64)
+        point = np.zeros(finest.shape[0], dtype=np.float64)
+        point[self.slice_axis] = self.slice_index
+        point[-1] = 1.0
+        return float((finest @ point)[self.slice_axis])
+
     def _spatial_window(self, window: ResidentWindow) -> tuple[np.ndarray, list[int]]:
         """Spatial view of a window and its start, cut to the plane in slice mode.
 
@@ -691,7 +795,8 @@ class ChimeraXVolumeTarget:
         started = perf_counter()
         transition = self.resident.complete(plan, retain_levels=True)
         for window in transition.retired:
-            if window is self.current_window:
+            if self._is_front_window(window):
+                # Keep what is on screen until a replacement is shown.
                 self._deferred_retired.add(window)
             else:
                 self._retire_window(window)
@@ -784,6 +889,13 @@ class ChimeraXVolumeTarget:
         if step_scale is not None:
             step = tuple(value * factor for value, factor in zip(step, step_scale, strict=True))
         origin = tuple(value + spatial_start[axis] * step[axis] for axis, value in enumerate(origin))
+        if self.slice_axis is not None:
+            # Draw every level at the slice's own depth (then nudged by
+            # _place_slice_volume). Coarse voxel centers sit up to half a coarse
+            # voxel away, and with a perspective camera planes at different
+            # depths render at different scales.
+            position = self.displayed_axes.index(self.slice_axis)
+            origin = tuple(self._slice_depth() if axis == position else value for axis, value in enumerate(origin))
         if len(self.displayed_axes) == 2:
             buffer = np.expand_dims(buffer, axis=0)
             step_xyz = (step[1], step[0], 1.0)
@@ -813,6 +925,8 @@ class ChimeraXVolumeTarget:
             self.name,
         )
         volume.display = False
+        if self.slice_axis is not None:
+            self._place_slice_volume(volume, level)
         self.owner.add([volume])
         add_callback = getattr(volume, "add_volume_change_callback", None)
         if add_callback is not None:
@@ -991,6 +1105,11 @@ class ChimeraXVolumeTarget:
                 self._mask_context(publication)
         return old if old is not resource else None
 
+    def _is_front_window(self, window: ResidentWindow) -> bool:
+        return window is self.current_window or any(
+            candidate[0] is window for candidate in self._front_resources.values()
+        )
+
     def _is_front_volume(self, volume) -> bool:
         return any(resource[1][2] is volume for resource in self._front_resources.values())
 
@@ -1079,16 +1198,30 @@ class ChimeraXVolumeTarget:
         front = self._front_resources.get(window.level)
         if front is not None and front[0] is window:
             self._front_resources.pop(window.level, None)
+        masked_by = None
         if resource is not None:
-            self._publication_context.pop(resource[2], None)
+            masked_by = self._publication_context.pop(resource[2], None)
             self._delete_volume(resource[2])
+        if (
+            masked_by is not None
+            and window.level != self._context_level
+            and self._masked_focus == (masked_by.level, masked_by.region)
+        ):
+            # The context was masked for this focus; mask it for the
+            # remaining one, or show it whole, instead of leaving a hole.
+            focus = self._active_focus_publication()
+            if focus is None:
+                self._restore_context()
+            else:
+                self._masked_focus = None
+                self._mask_context(focus)
         if self.current_window is window:
             self.current_window = None
             self._front_resource = None
 
     def _flush_deferred_retired(self) -> None:
         for window in tuple(self._deferred_retired):
-            if window is not self.current_window:
+            if window is not self.current_window and not self._is_front_window(window):
                 self._deferred_retired.discard(window)
                 self._retire_window(window)
 
@@ -1140,11 +1273,17 @@ class ChimeraXVolumeTarget:
                 volume.set_parameters(image_levels=[(value_range[0], 0.0), (value_range[1], 1.0)])
             else:
                 # Constant full brightness with a black-to-white ramp keeps the
-                # plane opaque, like a conventional electron micrograph.
-                volume.set_parameters(
-                    image_levels=[(value_range[0], 1.0), (value_range[1], 1.0)],
-                    image_colors=[(0.0, 0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0)],
-                )
+                # plane opaque, like a conventional electron micrograph. Zero
+                # stays below the first level, so masked context samples are
+                # transparent and never cover the detail plane.
+                low, high = value_range
+                black, white = (0.0, 0.0, 0.0, 1.0), (1.0, 1.0, 1.0, 1.0)
+                floor = 0.5 if np.issubdtype(window.data.dtype, np.integer) else low * 1e-3
+                if 0 < floor < low:
+                    levels, colors = [(floor, 1.0), (low, 1.0), (high, 1.0)], [black, black, white]
+                else:
+                    levels, colors = [(low, 1.0), (high, 1.0)], [black, white]
+                volume.set_parameters(image_levels=levels, image_colors=colors)
         state = self._capture_display_state(volume)
         if state is not None:
             self._display_state = state
@@ -1330,6 +1469,9 @@ class LodstoneVolumeController:
         if self._signature is not None and np.allclose(signature, self._signature, rtol=1e-7, atol=1e-7):
             return
         self._signature = signature
+        if self.target.slice_axis is not None and view.eye is not None:
+            position = self.target.displayed_axes.index(self.target.slice_axis)
+            self.target.set_slice_facing(1 if view.eye[position] >= self.target._slice_depth() else -1)
         # Lodstone's planner searches every block of a level for visible
         # tiles, so planning a view that cannot see the data walks the whole
         # pyramid (over a minute for a 14-level, terabyte-scale image). This
