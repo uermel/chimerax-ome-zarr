@@ -1795,6 +1795,14 @@ class LodstoneZarrModel(Model):
                 ),
             )
         self.report_stream_status()
+        if self.slice_axis is not None:
+            from .mouse import enable_plane_mouse_mode
+
+            if enable_plane_mouse_mode(session):
+                session.logger.info(
+                    "Move through planes with Shift+scroll, Shift+right-drag, Shift+two-finger swipe, "
+                    "or the 'omezarr plane' command.",
+                )
 
     @property
     def plane_count(self) -> int | None:
@@ -1802,6 +1810,20 @@ class LodstoneZarrModel(Model):
         if self.slice_axis is None:
             return None
         return int(self.source.pyramid.levels[0].shape[self.slice_axis])
+
+    def plane_step(self) -> int:
+        """Finest-level planes per plane of the resolution now on screen."""
+        shown = [
+            controller.target.current_window.level
+            for controller in self.controllers
+            if controller.target.current_window is not None
+        ]
+        levels = self.source.pyramid.levels
+        level = levels[min(shown) if shown else len(levels) - 1]
+        ratio = abs(level.voxel_to_world[self.slice_axis, self.slice_axis]) / abs(
+            levels[0].voxel_to_world[self.slice_axis, self.slice_axis],
+        )
+        return max(1, round(float(ratio)))
 
     def set_plane(self, index: int) -> None:
         """Move a slice-mode model to another finest-level plane and stream it."""
