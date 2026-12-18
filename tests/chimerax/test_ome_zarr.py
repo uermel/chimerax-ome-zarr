@@ -299,6 +299,11 @@ def test_lodstone_source_preserves_axes_chunks_and_angstrom_transforms(zarr_form
     np.testing.assert_allclose(level.voxel_to_world[:-1, -1], (0, 50, 60, 70))
 
 
+def _grid_extent(grid):
+    """Distance from the first to the last grid point along x, y, z."""
+    return tuple((size - 1) * step for size, step in zip(reversed(grid.matrix.shape), grid.step, strict=True))
+
+
 def test_lodstone_bounds_span_finest_level_when_coarsest_is_one_voxel(monkeypatch):
     # Deep pyramids end in a 1x1x1 level. Bounds built from it have zero size,
     # so ChimeraX would fit the camera onto a point inside the data.
@@ -340,10 +345,9 @@ def test_lodstone_bounds_span_finest_level_when_coarsest_is_one_voxel(monkeypatc
 
     bounds_grid = target._bounds_resource[1]
     finest_step, finest_origin = spatial_transform_angstrom(metadata.multiscales, metadata.multiscales.datasets[0])
-    assert bounds_grid.matrix.shape == (2, 2, 2)
     assert bounds_grid.origin == pytest.approx(tuple(reversed(finest_origin)))
-    # Two grid points spanning the first to last finest-level voxel centers (x, y, z).
-    assert bounds_grid.step == pytest.approx(
+    # Grid points spanning the first to last finest-level voxel centers (x, y, z).
+    assert _grid_extent(bounds_grid) == pytest.approx(
         tuple((size - 1) * step for size, step in zip((16, 12, 8), reversed(finest_step), strict=True)),
     )
 
@@ -512,8 +516,7 @@ def test_lodstone_target_uses_offset_bounded_resident_window(monkeypatch):
         gpu_budget=1024**2,
     )
     bounds_grid = target._bounds_resource[1]
-    assert bounds_grid.matrix.shape == (2, 2, 2)
-    assert bounds_grid.step == pytest.approx((390, 290, 190))
+    assert _grid_extent(bounds_grid) == pytest.approx((390, 290, 190))
     key = TileKey(0, (0, 0, 0), (0, -1, -1, -1))
     region = Region((0, 4, 5, 6), (1, 8, 10, 12))
     tile = Tile(key, region, 0.0)
@@ -804,6 +807,58 @@ def test_lodstone_slice_view_is_planned_at_the_plane_depth():
     assert controller.index == (10, None, None)
     # A new plane must replan although the camera has not moved.
     assert controller._signature is None and controller._active_coverage is None
+
+
+def test_lodstone_slice_masks_context_whose_plane_sits_at_another_depth():
+    # A coarse context plane's center rarely matches the detail plane's depth.
+    # Masking must still clear the context under the detail, or the context
+    # drawn nearer the camera hides the streamed detail.
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import PreparedPublication
+
+    def publication(level, region, array, transform):
+        return PreparedPublication(
+            request_epoch=1,
+            channel=0,
+            level=level,
+            region=region,
+            array=array,
+            transform=transform,
+            coverage=None,
+            bytes=array.nbytes,
+            value_range=None,
+            reason="test",
+        )
+
+    coarse = np.diag([4.0, 4.0, 4.0, 1.0])
+    coarse[:3, 3] = 1.5
+    # Finest plane 8 (center 1.625 in coarse coordinates) rounds to coarse
+    # plane 2, but its extent [1.625, 1.875] lies inside coarse plane 1.
+    context = publication(1, Region((2, 0, 0), (3, 4, 4)), np.full((1, 4, 4), 7, np.uint8), coarse)
+    focus = publication(0, Region((8, 0, 0), (9, 8, 8)), np.full((1, 8, 8), 5, np.uint8), np.eye(4))
+
+    half = np.zeros((1, 8, 8), np.uint8)
+    half[0, :, :4] = 5
+    # Coarse sample (y, x) holds finest samples 4y-2 .. 4y+1, clipped to the image.
+    full_mask = np.full((4, 4), 7)
+    full_mask[:2, :2] = 0
+    half_mask = np.full((4, 4), 7)
+    half_mask[:2, :1] = 0
+    for data, expected in ((focus.array, full_mask), (half, half_mask)):
+        grid = SimpleNamespace(array=None)
+        volume = object()
+        target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+        target.displayed_axes = (0, 1, 2)
+        target.slice_axis = 0
+        target._context_level = 1
+        target._masked_focus = None
+        target._front_resources = {1: (None, (context.array, grid, volume))}
+        target._publication_context = {volume: context}
+
+        target._mask_context(publication(0, focus.region, data, np.eye(4)))
+
+        np.testing.assert_array_equal(grid.array[0], expected)
 
 
 def test_chimerax_dispatcher_runs_one_callback_per_graphics_cycle():

@@ -45,6 +45,7 @@ DEFAULT_MAX_FOCUS_DIMENSION = 512
 # screen; 3-D rendering cost grows with the cube of the focus extent.
 DEFAULT_MAX_SLICE_DIMENSION = 2048
 SLICE_BLOCK_EXTENT = 256
+BOUNDS_SAMPLES = 64
 SLICE_CONTRAST_PERCENTILES = (0.5, 99.5)
 CAMERA_DEBOUNCE_MS = 180
 LOD_HYSTERESIS = 0.2
@@ -737,7 +738,9 @@ class ChimeraXVolumeTarget:
     def _create_bounds_volume(self, level: int):
         info = self.source.pyramid.levels[level]
         full_shape = tuple(1 if axis == self.slice_axis else info.shape[axis] for axis in self.displayed_axes)
-        shape = tuple(min(size, 2) for size in full_shape)
+        # The outline box encloses whole voxels, so few placeholder samples
+        # would make it overshoot the data by half a (huge) sample per side.
+        shape = tuple(min(size, BOUNDS_SAMPLES) for size in full_shape)
         step_scale = tuple(
             (full_size - 1) / (size - 1) if size > 1 else 1.0 for full_size, size in zip(full_shape, shape, strict=True)
         )
@@ -752,13 +755,14 @@ class ChimeraXVolumeTarget:
             step_scale=step_scale,
         )
         # Outline the data's extent until the first streamed level replaces
-        # this placeholder, so the user sees where data is coming in.
+        # this placeholder, so the user sees where data is coming in. Its
+        # zero samples lie below the image levels and stay invisible.
         # The guard keeps this from being captured as a user display change.
         set_parameters = getattr(resource[2], "set_parameters", None)
         if set_parameters is not None:
             self._synchronizing_display = True
             try:
-                set_parameters(show_outline_box=True)
+                set_parameters(show_outline_box=True, image_levels=((1.0, 0.0), (2.0, 0.0)))
             finally:
                 self._synchronizing_display = False
         resource[2].update_drawings()
@@ -1032,11 +1036,15 @@ class ChimeraXVolumeTarget:
         context = self._publication_context.get(volume)
         if context is None:
             return
-        overlap = _region_in_level(
-            focus.region,
-            focus.transform,
-            context.transform,
-        ).intersection(context.region)
+        mapped = _region_in_level(focus.region, focus.transform, context.transform)
+        if self.slice_axis is not None:
+            # Context and focus are both the slice, but their planes sit at
+            # different depths (coarse voxel centers); compare in-plane only.
+            start, stop = list(mapped.start), list(mapped.stop)
+            start[self.slice_axis] = context.region.start[self.slice_axis]
+            stop[self.slice_axis] = context.region.stop[self.slice_axis]
+            mapped = Region(tuple(start), tuple(stop))
+        overlap = mapped.intersection(context.region)
         masked = base.copy()
         if overlap is not None:
             if np.count_nonzero(focus.array) == focus.array.size:
@@ -1054,6 +1062,7 @@ class ChimeraXVolumeTarget:
                     context,
                     focus,
                     self.displayed_axes,
+                    flatten_axis=self.slice_axis,
                 )
         grid.array = masked
         values_changed = getattr(grid, "values_changed", None)
@@ -1215,8 +1224,14 @@ def _mask_occupied_context(
     context: PreparedPublication,
     focus: PreparedPublication,
     displayed_axes: tuple[int, ...],
+    *,
+    flatten_axis: int | None = None,
 ) -> None:
-    """Mask coarse samples covered by nonzero fine focus samples."""
+    """Mask coarse samples covered by nonzero fine focus samples.
+
+    ``flatten_axis`` names a slice axis along which both arrays hold one
+    plane; samples are matched in-plane regardless of the planes' depths.
+    """
     context_from_focus = np.linalg.solve(context.transform, focus.transform)
     ndim = focus.region.ndim
     base = np.asarray(focus.region.start, dtype=np.float64) + 0.5
@@ -1234,6 +1249,8 @@ def _mask_occupied_context(
         homogeneous = np.column_stack((points, np.ones(len(points))))
         mapped = (context_from_focus @ homogeneous.T).T[:, :ndim]
         indices = np.floor(mapped).astype(np.int64)
+        if flatten_axis is not None:
+            indices[:, flatten_axis] = context.region.start[flatten_axis]
         context_indices = np.column_stack(
             [indices[:, axis] - context.region.start[axis] for axis in displayed_axes],
         )
