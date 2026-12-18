@@ -14,7 +14,7 @@ from time import perf_counter
 import numpy as np
 from chimerax.core.models import Model
 from chimerax.map import volume_from_grid_data
-from chimerax.map_data import ArrayGridData
+from chimerax.map_data import ArrayGridData, GridData
 from lodstone import (
     Layout,
     PlanCoverage,
@@ -55,6 +55,10 @@ CAMERA_DEBOUNCE_MS = 180
 LOD_HYSTERESIS = 0.2
 MAX_INITIAL_VOXEL_FOOTPRINT = 4.0
 SLOW_CALLBACK_THRESHOLDS_MS = (16.0, 33.0, 100.0)
+DISPATCH_BUDGET_MS = 6.0
+# The proxy volume samples about this many points along each in-plane axis;
+# Lodstone streams the detail, so the proxy only needs overview resolution.
+PROXY_PLANE_SAMPLES = 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +106,11 @@ class VolumeDisplayState:
     image_brightness_factor: float
     transparency_depth: float
     default_rgba: tuple[float, ...]
+
+
+def session_has_gui(session) -> bool:
+    ui = getattr(session, "ui", None)
+    return bool(getattr(ui, "is_gui", False))
 
 
 def _homogeneous_place(place) -> np.ndarray:
@@ -199,6 +208,39 @@ def _pyramid_in_view(pyramid, view: View) -> bool:
     return not any(np.all(clip[:, axis] > w) or np.all(clip[:, axis] < -w) for axis in range(3))
 
 
+class StreamedGridData(GridData):
+    """Full-resolution grid of a streamed image that holds no data itself.
+
+    The proxy volume built on it is what users see in ChimeraX's model and
+    Volume Viewer panels: its region, levels and display drive streaming,
+    while the streamed resolution levels render as its child drawings.
+    ``sample(ijk_origin, ijk_size, ijk_step)`` supplies the proxy's own
+    overview image from data already streamed, or ``None`` for an empty one.
+    """
+
+    def __init__(self, size_xyz, *, value_type, origin, step, name, sample) -> None:
+        GridData.__init__(
+            self,
+            tuple(int(value) for value in size_xyz),
+            value_type=value_type,
+            origin=origin,
+            step=step,
+            name=name,
+        )
+        self._sample = sample
+
+    def read_matrix(self, ijk_origin=(0, 0, 0), ijk_size=None, ijk_step=(1, 1, 1), progress=None):
+        if ijk_size is None:
+            ijk_size = self.size
+        shape = tuple(
+            max(1, (int(size) + int(step) - 1) // int(step)) for size, step in zip(ijk_size, ijk_step, strict=False)
+        )
+        array = self._sample(tuple(ijk_origin), tuple(ijk_size), tuple(ijk_step))
+        if array is None or array.shape != tuple(reversed(shape)):
+            return np.zeros(tuple(reversed(shape)), dtype=self.value_type)
+        return array
+
+
 class ChimeraXDispatcher:
     """Drain Lodstone target calls on ChimeraX's graphics thread."""
 
@@ -212,14 +254,19 @@ class ChimeraXDispatcher:
             self._callbacks.append(callback)
 
     def _graphics_update(self, *_args) -> None:
-        # Bound host work to one Lodstone delivery per graphics cycle. A slow
-        # store may extend refinement latency, but it cannot create an
-        # unbounded drain burst immediately after camera debounce.
-        with self._lock:
-            if not self._callbacks:
+        # Bound host work per graphics cycle by time rather than count: most
+        # deliveries take well under a millisecond, and running only one per
+        # frame added a frame of latency to every hop of a plan. A slow
+        # callback still ends the cycle's drain, so bursts cannot stall a frame.
+        started = perf_counter()
+        while True:
+            with self._lock:
+                if not self._callbacks:
+                    return
+                callback = self._callbacks.popleft()
+            callback()
+            if (perf_counter() - started) * 1000.0 >= DISPATCH_BUDGET_MS:
                 return
-            callback = self._callbacks.popleft()
-        callback()
 
     def close(self) -> None:
         if self._handler is not None:
@@ -252,9 +299,12 @@ class ChimeraXVolumeTarget:
         max_focus_dimension: int = DEFAULT_MAX_FOCUS_DIMENSION,
         slice_axis: int | None = None,
         slice_index: int | None = None,
+        parent=None,
     ) -> None:
         self.owner = owner
         self.session = owner.session
+        # The proxy volume that owns this target's drawings, if any.
+        self.parent = parent
         self.source = source
         self.metadata = metadata
         self.displayed_axes = tuple(displayed_axes)
@@ -315,8 +365,15 @@ class ChimeraXVolumeTarget:
         # a single voxel, whose zero-size bounds would fit the camera onto a
         # point inside the data and make the first plan request full
         # resolution everywhere.
-        self._bounds_resource = self._create_bounds_volume(0)
-        self._bounds_resource[2].display = self._channel_active()
+        # A proxy volume already spans the data, so it provides the bounds.
+        self._bounds_resource = None
+        if parent is None:
+            self._bounds_resource = self._create_bounds_volume(0)
+            self._bounds_resource[2].display = self._channel_active()
+        else:
+            add_callback = getattr(parent, "add_volume_change_callback", None)
+            if add_callback is not None:
+                add_callback(self._volume_changed)
 
     def layout(self, view, pyramid) -> Layout:
         return Layout(
@@ -713,9 +770,15 @@ class ChimeraXVolumeTarget:
 
         finest = np.asarray(self.source.pyramid.levels[0].voxel_to_world, dtype=np.float64)
         step = abs(float(finest[self.slice_axis, self.slice_axis]))
+        if self.parent is None:
+            planes = -level  # finer levels in front
+        elif level == self._context_level:
+            planes = -1  # behind the proxy, which shows the same overview
+        else:
+            planes = self._context_level - level  # in front of the proxy, finer nearer
         offset = [0.0, 0.0, 0.0]
         offset[len(self.displayed_axes) - 1 - self.displayed_axes.index(self.slice_axis)] = (
-            -self._slice_facing * level * 0.5 * step
+            self._slice_facing * planes * 0.5 * step
         )
         volume.position = translation(offset)
 
@@ -727,6 +790,43 @@ class ChimeraXVolumeTarget:
         for window, (_array, _grid, volume) in tuple(self.resources.items()):
             if not volume.deleted:
                 self._place_slice_volume(volume, window.level)
+
+    def sample_overview(self, ijk_origin, ijk_size, ijk_step):
+        """The proxy's image: the streamed context level, resampled to its grid.
+
+        Indices are finest-level x, y, z. Returns ``None`` until a context
+        level has been published.
+        """
+        candidate = self._front_resources.get(self._context_level)
+        if candidate is None:
+            return None
+        context = self._publication_context.get(candidate[1][2])
+        if context is None:
+            return None
+        finest = np.asarray(self.source.pyramid.levels[0].voxel_to_world, dtype=np.float64)
+        indices = []
+        for spatial, data_axis in enumerate(self.displayed_axes):
+            xyz_axis = len(self.displayed_axes) - 1 - spatial
+            count = max(1, (int(ijk_size[xyz_axis]) + int(ijk_step[xyz_axis]) - 1) // int(ijk_step[xyz_axis]))
+            fine = int(ijk_origin[xyz_axis]) + int(ijk_step[xyz_axis]) * np.arange(count)
+            if data_axis == self.slice_axis:
+                # The context holds one plane; use it for the requested plane.
+                indices.append(np.zeros(count, dtype=np.int64))
+                continue
+            world = finest[data_axis, data_axis] * fine + finest[data_axis, -1]
+            coarse = (world - context.transform[data_axis, -1]) / context.transform[data_axis, data_axis]
+            local = np.floor(coarse + 0.5).astype(np.int64) - context.region.start[data_axis]
+            indices.append(np.clip(local, 0, context.array.shape[spatial] - 1))
+        return context.array[np.ix_(*indices)]
+
+    def _refresh_proxy(self) -> None:
+        data = getattr(self.parent, "data", None)
+        if data is None or self.slice_axis is None:
+            return
+        clear = getattr(data, "clear_cache", None)
+        if clear is not None:
+            clear()
+        data.values_changed()
 
     def _slice_depth(self) -> float:
         """World coordinate (Angstrom) of the finest-level slice plane."""
@@ -927,7 +1027,12 @@ class ChimeraXVolumeTarget:
         volume.display = False
         if self.slice_axis is not None:
             self._place_slice_volume(volume, level)
-        self.owner.add([volume])
+        if self.parent is None:
+            self.owner.add([volume])
+        else:
+            # A drawing, not a model: streamed levels come and go without
+            # appearing in the model and Volume Viewer panels.
+            self.parent.add_drawing(volume)
         add_callback = getattr(volume, "add_volume_change_callback", None)
         if add_callback is not None:
             add_callback(self._volume_changed)
@@ -946,6 +1051,8 @@ class ChimeraXVolumeTarget:
         return buffer, grid, volume
 
     def _link_channel_volumes(self, level: int) -> None:
+        if self.parent is not None:
+            return  # The proxy volumes carry the channel grouping.
         volumes = []
         for controller in getattr(self.owner, "controllers", ()):
             for window, (_buffer, _grid, volume) in controller.target.resources.items():
@@ -1095,6 +1202,7 @@ class ChimeraXVolumeTarget:
         self._front_resource = candidate
         self._front_resources[level] = candidate
         if level == self._context_level:
+            self._refresh_proxy()
             self._masked_focus = None
             focus = self._active_focus_publication()
             if focus is not None:
@@ -1287,6 +1395,8 @@ class ChimeraXVolumeTarget:
         state = self._capture_display_state(volume)
         if state is not None:
             self._display_state = state
+            if self.parent is not None and hasattr(self.parent, "set_parameters"):
+                self._apply_display_state(self.parent, state)
 
     def _volume_changed(self, volume, change: str) -> None:
         if self._synchronizing_display or change not in {
@@ -1403,6 +1513,8 @@ def _mask_occupied_context(
 class LodstoneVolumeController:
     """Translate the active ChimeraX camera into Lodstone view snapshots."""
 
+    _index_changed = False
+
     def __init__(
         self,
         owner,
@@ -1422,6 +1534,7 @@ class LodstoneVolumeController:
         self._signature = None
         self._target_level = None
         self._active_coverage = None
+        self._index_changed = False
         self._pending_view = None
         self._debounce_timer = None
         self._request_epoch = 0
@@ -1485,6 +1598,15 @@ class LodstoneVolumeController:
         self.target.invalidate_request(self._request_epoch)
         if self._target_level is None:
             self._submit_view(view, reason="initial")
+            return
+        if self._index_changed:
+            # An explicit plane or index change, not camera motion: plan now.
+            self._index_changed = False
+            self._pending_view = None
+            if self._debounce_timer is not None:
+                self._debounce_timer.stop()
+                self._debounce_timer = None
+            self._submit_view(view, reason="index")
             return
 
         self._pending_view = view
@@ -1683,6 +1805,7 @@ class LodstoneVolumeController:
         # Force a new plan on the next frame even though the camera is still.
         self._signature = None
         self._active_coverage = None
+        self._index_changed = True
 
     def close(self) -> None:
         if self._debounce_timer is not None:
@@ -1764,6 +1887,8 @@ class LodstoneZarrModel(Model):
 
         self.dispatcher = ChimeraXDispatcher(session)
         self.runtime = Runtime(compute_workers=2)
+        self.proxies = []
+        self._syncing_region = False
         for channel_index in range(channel_count):
             index = [None] * len(multiscales.axes)
             if time_axis is not None:
@@ -1772,6 +1897,7 @@ class LodstoneZarrModel(Model):
                 index[channel_axis] = channel_index
             if self.slice_axis is not None:
                 index[self.slice_axis] = self.slice_index
+            proxy = self._create_proxy(name, channel_index, selected_time) if session_has_gui(session) else None
             target = ChimeraXVolumeTarget(
                 self,
                 self.source,
@@ -1783,6 +1909,7 @@ class LodstoneZarrModel(Model):
                 gpu_budget=gpu_budget,
                 slice_axis=self.slice_axis,
                 slice_index=self.slice_index,
+                parent=proxy,
             )
             self.controllers.append(
                 LodstoneVolumeController(
@@ -1794,15 +1921,80 @@ class LodstoneZarrModel(Model):
                     self.dispatcher,
                 ),
             )
-        self.report_stream_status()
-        if self.slice_axis is not None:
-            from .mouse import enable_plane_mouse_mode
+        if len(self.proxies) > 1:
+            from chimerax.map.volume import MapChannels
 
-            if enable_plane_mouse_mode(session):
-                session.logger.info(
-                    "Move through planes with Shift+scroll, Shift+right-drag, Shift+two-finger swipe, "
-                    "or the 'omezarr plane' command.",
-                )
+            MapChannels(self.proxies)
+        for target, proxy in zip((controller.target for controller in self.controllers), self.proxies, strict=False):
+            proxy._lodstone_sample = target.sample_overview
+        for proxy in self.proxies:
+            proxy.add_volume_change_callback(self._proxy_changed)
+        self.report_stream_status()
+
+    def _create_proxy(self, name: str, channel_index: int, time_index: int):
+        """Build the volume users interact with; streamed levels draw as its children."""
+        multiscales = self.ome_zarr_metadata.multiscales
+        spatial = multiscales.spatial_indices
+        finest = self.source.pyramid.levels[0]
+        step, origin = spatial_transform_angstrom(multiscales, multiscales.datasets[0])
+        size_xyz = tuple(int(finest.shape[axis]) for axis in reversed(spatial))
+        if len(spatial) == 2:
+            size_xyz, step, origin = (*size_xyz, 1), (*step[::-1], 1.0), (*origin[::-1], 0.0)
+        else:
+            step, origin = tuple(reversed(step)), tuple(reversed(origin))
+        value_type = np.dtype(
+            np.float32 if finest.dtype in (np.dtype(np.float16), np.dtype(np.uint64)) else finest.dtype,
+        )
+        proxy_ref = []
+
+        def sample(ijk_origin, ijk_size, ijk_step):
+            proxy = proxy_ref[0] if proxy_ref else None
+            sampler = getattr(proxy, "_lodstone_sample", None)
+            return None if sampler is None else sampler(ijk_origin, ijk_size, ijk_step)
+
+        grid = StreamedGridData(size_xyz, value_type=value_type, origin=origin, step=step, name=name, sample=sample)
+        grid.channel = channel_index
+        grid.time = time_index
+        proxy = volume_from_grid_data(grid, self.session, style="image", open_model=False, show_dialog=False)
+        proxy_ref.append(proxy)
+        axes_types = [axis.type for axis in multiscales.axes]
+        _apply_omero_display(
+            proxy,
+            self.ome_zarr_metadata.omero,
+            channel_index,
+            time_index,
+            "channel" in axes_types,
+            "time" in axes_types,
+            name,
+        )
+        ijk_min, ijk_max = [0, 0, 0], [size - 1 for size in size_xyz]
+        sample_step = max(1, -(-max(size_xyz[:2]) // PROXY_PLANE_SAMPLES))
+        ijk_step = [sample_step, sample_step, sample_step]
+        if self.slice_axis is not None:
+            axis = len(spatial) - 1 - spatial.index(self.slice_axis)
+            ijk_min[axis] = ijk_max[axis] = self.slice_index
+            ijk_step[axis] = 1
+        proxy.new_region(ijk_min, ijk_max, ijk_step, adjust_step=False, adjust_voxel_limit=False)
+        self.add([proxy])
+        self.proxies.append(proxy)
+        return proxy
+
+    def _proxy_axis(self) -> int:
+        spatial = self.ome_zarr_metadata.multiscales.spatial_indices
+        return len(spatial) - 1 - spatial.index(self.slice_axis)
+
+    def _proxy_changed(self, proxy, change: str) -> None:
+        """Translate native region edits (Volume Viewer slider, move planes) into streaming."""
+        if change != "region changed" or self._syncing_region or self.slice_axis is None:
+            return
+        ijk_min, ijk_max, _ijk_step = proxy.region
+        axis = self._proxy_axis()
+        if ijk_min[axis] == ijk_max[axis]:
+            self.set_plane(int(ijk_min[axis]))
+        else:
+            self.session.logger.status(
+                f"{self.name}: streaming shows single planes along this axis; use the plane slider to move it.",
+            )
 
     @property
     def plane_count(self) -> int | None:
@@ -1810,20 +2002,6 @@ class LodstoneZarrModel(Model):
         if self.slice_axis is None:
             return None
         return int(self.source.pyramid.levels[0].shape[self.slice_axis])
-
-    def plane_step(self) -> int:
-        """Finest-level planes per plane of the resolution now on screen."""
-        shown = [
-            controller.target.current_window.level
-            for controller in self.controllers
-            if controller.target.current_window is not None
-        ]
-        levels = self.source.pyramid.levels
-        level = levels[min(shown) if shown else len(levels) - 1]
-        ratio = abs(level.voxel_to_world[self.slice_axis, self.slice_axis]) / abs(
-            levels[0].voxel_to_world[self.slice_axis, self.slice_axis],
-        )
-        return max(1, round(float(ratio)))
 
     def set_plane(self, index: int) -> None:
         """Move a slice-mode model to another finest-level plane and stream it."""
@@ -1838,6 +2016,17 @@ class LodstoneZarrModel(Model):
             selection = list(controller.index)
             selection[self.slice_axis] = index
             controller.set_index(selection)
+        # Keep the proxies' planes in step when the change came from a command.
+        axis = self._proxy_axis()
+        self._syncing_region = True
+        try:
+            for proxy in self.proxies:
+                ijk_min, ijk_max, ijk_step = (list(values) for values in proxy.region)
+                if ijk_min[axis] != index or ijk_max[axis] != index:
+                    ijk_min[axis] = ijk_max[axis] = index
+                    proxy.new_region(ijk_min, ijk_max, ijk_step, adjust_step=False, adjust_voxel_limit=False)
+        finally:
+            self._syncing_region = False
         self.session.main_view.redraw_needed = True
 
     @property

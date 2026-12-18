@@ -861,7 +861,11 @@ def test_lodstone_slice_masks_context_whose_plane_sits_at_another_depth():
         np.testing.assert_array_equal(grid.array[0], expected)
 
 
-def test_chimerax_dispatcher_runs_one_callback_per_graphics_cycle():
+def test_chimerax_dispatcher_drains_cheap_callbacks_within_a_frame_budget():
+    import time
+
+    from src.lodstone_adapter import DISPATCH_BUDGET_MS
+
     class Triggers:
         def add_handler(self, _name, callback):
             self.callback = callback
@@ -870,13 +874,21 @@ def test_chimerax_dispatcher_runs_one_callback_per_graphics_cycle():
     triggers = Triggers()
     dispatcher = ChimeraXDispatcher(type("Session", (), {"triggers": triggers})())
     calls = []
+
+    def slow():
+        calls.append("slow")
+        time.sleep(DISPATCH_BUDGET_MS / 1000 * 1.5)
+
     dispatcher(lambda: calls.append(1))
     dispatcher(lambda: calls.append(2))
+    dispatcher(slow)
+    dispatcher(lambda: calls.append(3))
 
+    # Cheap callbacks share one graphics cycle; a slow one ends the cycle.
     triggers.callback()
-    assert calls == [1]
+    assert calls == [1, 2, "slow"]
     triggers.callback()
-    assert calls == [1, 2]
+    assert calls == [1, 2, "slow", 3]
 
 
 def test_lodstone_volume_deletion_is_idempotent():
