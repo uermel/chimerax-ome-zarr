@@ -776,11 +776,32 @@ class ChimeraXVolumeTarget:
             planes = -1  # behind the proxy, which shows the same overview
         else:
             planes = self._context_level - level  # in front of the proxy, finer nearer
+        # Volumes are built at the slice depth of their time; follow the
+        # current slice so every level stays ordered around the proxy plane.
+        shift = self._slice_depth() - getattr(volume, "_lodstone_depth", self._slice_depth())
         offset = [0.0, 0.0, 0.0]
         offset[len(self.displayed_axes) - 1 - self.displayed_axes.index(self.slice_axis)] = (
-            self._slice_facing * planes * 0.5 * step
+            shift + self._slice_facing * planes * 0.5 * step
         )
         volume.position = translation(offset)
+
+    def plane_changed(self) -> None:
+        """Follow a new slice index at once: move every level to the new depth
+        and hide levels whose streamed plane no longer matches the slice.
+
+        Without this the proxy jumped to the new plane while streamed levels
+        stayed at the old one, so depending on the direction of travel the
+        overview covered the detail or the detail froze over the overview.
+        """
+        for window, (_array, _grid, volume) in tuple(self.resources.items()):
+            if volume.deleted:
+                continue
+            self._place_slice_volume(volume, window.level)
+            publication = self._publication_context.get(volume)
+            if publication is None or window.level == self._context_level:
+                continue
+            if publication.region.start[self.slice_axis] != self._slice_plane(window.level):
+                volume.display = False
 
     def set_slice_facing(self, facing: int) -> None:
         """Record which side of the slice the camera is on (+1 or -1) and reorder."""
@@ -1026,6 +1047,7 @@ class ChimeraXVolumeTarget:
         )
         volume.display = False
         if self.slice_axis is not None:
+            volume._lodstone_depth = self._slice_depth()
             self._place_slice_volume(volume, level)
         if self.parent is None:
             self.owner.add([volume])
@@ -2013,6 +2035,7 @@ class LodstoneZarrModel(Model):
         self.slice_index = index
         for controller in self.controllers:
             controller.target.slice_index = index
+            controller.target.plane_changed()
             selection = list(controller.index)
             selection[self.slice_axis] = index
             controller.set_index(selection)
