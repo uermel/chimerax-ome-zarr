@@ -35,6 +35,11 @@ from lodstone import (
 )
 from lodstone.sources import ArrayPyramidSource
 
+try:  # Private: used to pin playback to one level; without it playback uses the coarsest.
+    from lodstone.planner import _voxel_footprint_px
+except ImportError:  # pragma: no cover - depends on the installed lodstone
+    _voxel_footprint_px = None
+
 from .map_data.constants import UNITFACTOR
 from .map_data.ome_metadata import OMEZarrFormatError, parse_ome_zarr_metadata, spatial_transform_angstrom
 from .map_data.zarr_grid import _apply_omero_display
@@ -55,13 +60,22 @@ VOLUME_BLOCK_SHAPE = (64, 128, 128)
 # Most bytes of whole chunks one block may need before it can be shown.
 MAX_BLOCK_FETCH_BYTES = 16 * 1024**2
 LAYOUT_HAS_LEVEL_BLOCK_SHAPES = "level_block_shapes" in getattr(Layout, "__dataclass_fields__", {})
-# Time-series playback: stream only the coarsest level so each timepoint loads
-# quickly (detail follows once playback stops), wait (at most this long) for a
-# timepoint to load before showing the next, and fetch the following
-# timepoints' chunks ahead into the store cache.
+# Time-series playback streams the finest level whose timepoint the measured
+# download rate fetches in about PLAYBACK_STEP_S (the coarsest level while the
+# rate is unknown; detail follows once playback stops), and steps coarser after
+# PLAYBACK_SLOW_STEPS timepoints in a row took longer than PLAYBACK_SLOW_STEP_S.
+# It waits (at most PLAYBACK_MAX_WAIT_S) for a timepoint to load before showing
+# the next, and fetches the following timepoints' chunks ahead into the store
+# cache.
 PLAYBACK_LOD_BIAS = 1e9
+PLAYBACK_STEP_S = 1.0
+PLAYBACK_SLOW_STEP_S = 2.0
+PLAYBACK_SLOW_STEPS = 2
 PLAYBACK_MAX_WAIT_S = 4.0
-READAHEAD_TIMEPOINTS = 4
+READAHEAD_TIMEPOINTS = 8
+# The download rate is averaged over this much recent loading time.
+THROUGHPUT_WINDOW_S = 30.0
+THROUGHPUT_MIN_BUSY_S = 0.5
 SLICE_BLOCK_EXTENT = 256
 BOUNDS_SAMPLES = 64
 SLICE_CONTRAST_PERCENTILES = (0.5, 99.5)
@@ -1867,6 +1881,99 @@ def _chunk_selections(selection: tuple[slice, ...], chunks: tuple[int, ...]):
     yield from itertools.product(*ranges)
 
 
+class ThroughputMeter:
+    """Bytes per second the streams deliver while loading, over recent loading time.
+
+    Samples from parallel streams (one per channel) overlap in time; their
+    union counts as loading time, so the rate is the combined one.
+    """
+
+    def __init__(self, window_s: float = THROUGHPUT_WINDOW_S, min_busy_s: float = THROUGHPUT_MIN_BUSY_S) -> None:
+        self.window_s = window_s
+        self.min_busy_s = min_busy_s
+        self._bytes = 0.0
+        self._busy = 0.0
+        self._last_end = None
+
+    def record(self, nbytes: float, start: float, end: float) -> None:
+        if nbytes < 0 or end <= start:
+            return
+        begin = start if self._last_end is None else max(start, self._last_end)
+        self._busy += max(0.0, end - begin)
+        self._last_end = end if self._last_end is None else max(self._last_end, end)
+        self._bytes += nbytes
+        if self._busy > self.window_s:
+            # Forget older loading proportionally, keeping a sliding average.
+            self._bytes *= self.window_s / self._busy
+            self._busy = self.window_s
+
+    def rate(self) -> float | None:
+        """Bytes per second, or None until enough loading has been seen."""
+        if self._busy < self.min_busy_s or self._bytes <= 0:
+            return None
+        return self._bytes / self._busy
+
+
+def window_timepoint_bytes(levels, displayed_axes, paused_level: int, region, level: int) -> float:
+    """Bytes of one timepoint and channel when ``region`` (at ``paused_level``) streams at ``level``."""
+    shape, paused = levels[level].shape, levels[paused_level].shape
+    full = float(np.prod([shape[axis] for axis in displayed_axes], dtype=np.float64))
+    if region is None:
+        voxels = full
+    else:
+        extent = float(np.prod([region.stop[axis] - region.start[axis] for axis in displayed_axes], dtype=np.float64))
+        scale = float(np.prod([shape[axis] / paused[axis] for axis in displayed_axes], dtype=np.float64))
+        voxels = min(extent * scale, full)
+    return voxels * np.dtype(levels[level].dtype).itemsize
+
+
+def playback_level(
+    timepoint_bytes,
+    rate: float | None,
+    first: int,
+    coarsest: int,
+    step_s: float = PLAYBACK_STEP_S,
+) -> int:
+    """Finest level, from ``first``, whose timepoint loads within ``step_s`` at ``rate``.
+
+    ``timepoint_bytes(level)`` is the cost of one timepoint at that level,
+    asked finest first and only as far as needed; the coarsest level is the
+    answer when none keeps up or the rate is unknown.
+    """
+    if rate is None or rate <= 0:
+        return coarsest
+    for level in range(first, coarsest):
+        if timepoint_bytes(level) <= rate * step_s:
+            return level
+    return coarsest
+
+
+def tiles_bytes(tiles, level: int, displayed_axes, itemsize: int) -> float:
+    """Bytes of the ``tiles`` at ``level``."""
+    voxels = sum(
+        math.prod(tile.region.stop[axis] - tile.region.start[axis] for axis in displayed_axes)
+        for tile in tiles
+        if tile.key.level == level
+    )
+    return float(voxels * itemsize)
+
+
+def level_lod_bias(levels, view, level: int) -> float:
+    """A planner LOD bias that selects ``level`` for ``view``.
+
+    The planner picks the coarsest level whose voxel footprint is within the
+    bias, so a value between this level's and the next coarser one's
+    footprints pins it (with margin for the camera moving).
+    """
+    if level >= len(levels) - 1 or view is None or _voxel_footprint_px is None:
+        return PLAYBACK_LOD_BIAS
+    fine = _voxel_footprint_px(levels[level].voxel_to_world, levels[level].shape, view)
+    coarse = _voxel_footprint_px(levels[level + 1].voxel_to_world, levels[level + 1].shape, view)
+    if not (math.isfinite(fine) and math.isfinite(coarse)) or fine <= 0 or coarse <= fine:
+        return PLAYBACK_LOD_BIAS
+    return math.sqrt(fine * coarse)
+
+
 def _grid_values_changed(grid: object, volume: object) -> None:
     """Tell ChimeraX a streamed grid's values were replaced in place.
 
@@ -2124,6 +2231,10 @@ class LodstoneVolumeController:
         self.phase = "starting"
         self.planned_level = None
         self.last_status = None
+        self.last_view = None
+        self._last_plan = None
+        # Download-rate bookkeeping: (generation, time, bytes) of the last sample.
+        self._meter_mark = None
         self._disconnect_status = self.stream.on_status_changed(self._status_changed)
         self._handler = self.session.triggers.add_handler("graphics update", self._graphics_update)
 
@@ -2269,6 +2380,9 @@ class LodstoneVolumeController:
         self._target_level = plan.target_level
         self.planned_level = plan.target_level
         self.last_status = None
+        self.last_view = view
+        self._last_plan = plan
+        self._meter_mark = (None, perf_counter(), 0)
         self.stream.submit(view, plan)
         self._active_coverage = plan.coverage
         self._set_phase("loading")
@@ -2281,6 +2395,7 @@ class LodstoneVolumeController:
 
     def _status_changed(self, status) -> None:
         self.last_status = status
+        self._measure(status)
         if status.state == "failed":
             self.session.logger.warning(
                 f"Lodstone {self.target.name} failed: {status.error}",  # noqa: G004
@@ -2357,6 +2472,41 @@ class LodstoneVolumeController:
         finest = self.source.pyramid.levels[0]
         point = np.array([0.0 if value is None else float(value) for value in self.index] + [1.0])
         return float((np.asarray(finest.voxel_to_world, dtype=np.float64) @ point)[data_axis])
+
+    def timepoint_bytes(self, level: int) -> float | None:
+        """Bytes of one timepoint of the current view at ``level``, block by block as planned.
+
+        None if the view is unknown or no LOD bias selects that level for it.
+        """
+        view = self.last_view
+        if view is None:
+            return None
+        pyramid = self.source.pyramid
+        plan = self._last_plan
+        if plan is None or level != plan.target_level:
+            planner = Planner(lod_bias=level_lod_bias(pyramid.levels, view, level), progressive=False)
+            try:
+                plan = planner.plan(pyramid, view, self.target.layout(view, pyramid))
+            except Exception:  # noqa: BLE001 - an estimate only
+                return None
+            if plan.target_level != level:
+                return None
+        itemsize = np.dtype(pyramid.levels[level].dtype).itemsize
+        return tiles_bytes(plan.desired or plan.wanted, level, self.displayed_axes, itemsize)
+
+    def _measure(self, status) -> None:
+        """Report the bytes read since the last status, and over what time, to the owner."""
+        mark = self._meter_mark
+        if mark is None or status.state not in {"loading", "complete"}:
+            return
+        generation, start, nbytes = mark
+        if generation is not None and generation != status.generation:
+            return  # A status of an earlier plan.
+        now = perf_counter()
+        record = getattr(self.owner, "record_throughput", None)
+        if record is not None:
+            record(status.bytes_read - nbytes, start, now)
+        self._meter_mark = None if status.state == "complete" else (status.generation, now, status.bytes_read)
 
     def request_replan(self) -> None:
         """Plan again on the next frame, for example after changing the planner's LOD bias."""
@@ -2532,6 +2682,11 @@ class LodstoneZarrModel(Model):
         self._time_changed_at = 0.0
         self._readahead = None
         self._paused_lod_bias: dict[int, float] = {}
+        self._throughput = ThroughputMeter()
+        # Level streamed while playing, and slow-step bookkeeping.
+        self._playback_level = None
+        self._slow_steps = 0
+        self._step_noted = None
         self._read_ahead_keys = set()
         self._channel_count = channel_count
         # Streamed slice planes, data axis -> finest-level index. One stream
@@ -2831,40 +2986,116 @@ class LodstoneZarrModel(Model):
 
         Playback waits for this so each timepoint is seen before the next.
         """
-        if perf_counter() - self._time_changed_at > PLAYBACK_MAX_WAIT_S:
-            return False
-        for controller in self.controllers:
-            if self._time_axis is not None and controller.index[self._time_axis] != self.time_index:
-                return True
-            if controller.phase in {"starting", "planning", "loading"}:
-                return True
+        elapsed = perf_counter() - self._time_changed_at
+        if elapsed <= PLAYBACK_MAX_WAIT_S:
+            for controller in self.controllers:
+                if self._time_axis is not None and controller.index[self._time_axis] != self.time_index:
+                    return True
+                if controller.phase in {"starting", "planning", "loading"}:
+                    return True
+        if self._playing and self._step_noted != self.time_index:
+            self._step_noted = self.time_index
+            self._note_step(elapsed)
         return False
+
+    def record_throughput(self, nbytes: float, start: float, end: float) -> None:
+        """Count streamed bytes towards the download rate that picks the playback level.
+
+        Only while paused: during playback the read-ahead has already fetched
+        most chunks, which would overstate the rate.
+        """
+        if not self._playing:
+            self._throughput.record(nbytes, start, end)
+
+    def _choose_playback_level(self) -> int:
+        """Finest level (no finer than any channel shows now) whose timepoint downloads in time."""
+        levels = self.source.pyramid.levels
+        coarsest = len(levels) - 1
+        paused = [
+            controller.planned_level if controller.planned_level is not None else coarsest
+            for controller in self.controllers
+        ]
+        if not paused:
+            return coarsest
+
+        def cost(level: int) -> float:
+            total = 0.0
+            for controller, paused_level in zip(self.controllers, paused, strict=True):
+                planned = controller.timepoint_bytes(max(level, paused_level))
+                if planned is None:
+                    window = controller.target._publication_window(paused_level)
+                    region = None if window is None else window.region
+                    planned = window_timepoint_bytes(
+                        levels,
+                        controller.displayed_axes,
+                        paused_level,
+                        region,
+                        max(level, paused_level),
+                    )
+                total += planned
+            return total
+
+        return playback_level(cost, self._throughput.rate(), min(paused), coarsest)
+
+    def _apply_playback_level(self) -> None:
+        levels = self.source.pyramid.levels
+        for controller in self.controllers:
+            planner = controller.stream.planner
+            paused_bias = self._paused_lod_bias.get(id(controller), planner.lod_bias)
+            paused_level = controller.planned_level
+            if paused_level is not None and self._playback_level <= paused_level:
+                planner.lod_bias = paused_bias
+            else:
+                planner.lod_bias = max(paused_bias, level_lod_bias(levels, controller.last_view, self._playback_level))
+            controller.request_replan()
+
+    def _note_step(self, elapsed: float) -> None:
+        """Step to a coarser playback level when timepoints keep loading too slowly."""
+        self._slow_steps = self._slow_steps + 1 if elapsed > PLAYBACK_SLOW_STEP_S else 0
+        coarsest = len(self.source.pyramid.levels) - 1
+        if self._slow_steps < PLAYBACK_SLOW_STEPS or self._playback_level is None or self._playback_level >= coarsest:
+            return
+        self._slow_steps = 0
+        self._playback_level += 1
+        self._apply_playback_level()
+        self._log_playback_level()
+
+    def _log_playback_level(self) -> None:
+        rate = self._throughput.rate()
+        measured = "download rate not measured yet" if rate is None else f"{rate / 1024**2:.0f} MiB/s"
+        self.session.logger.info(
+            f"Streaming {self.name}: playing at L{self._playback_level} ({measured})",  # noqa: G004
+        )
 
     def set_playing(self, playing: bool) -> None:
         """Trade detail for speed while a time series plays; refine once it stops."""
         playing = bool(playing)
         if playing == self._playing:
             return
-        self._playing = playing
-        for controller in self.controllers:
-            planner = controller.stream.planner
-            if playing:
-                self._paused_lod_bias[id(controller)] = planner.lod_bias
-                planner.lod_bias = PLAYBACK_LOD_BIAS
-            else:
-                planner.lod_bias = self._paused_lod_bias.pop(id(controller), 1.0)
-            controller.request_replan()
         if playing:
+            self._playback_level = self._choose_playback_level()
+            self._slow_steps = 0
+            self._step_noted = self.time_index
+            for controller in self.controllers:
+                self._paused_lod_bias[id(controller)] = controller.stream.planner.lod_bias
+        self._playing = playing
+        if playing:
+            self._apply_playback_level()
+            self._log_playback_level()
             self._read_ahead()
         else:
+            for controller in self.controllers:
+                controller.stream.planner.lod_bias = self._paused_lod_bias.pop(id(controller), 1.0)
+                controller.request_replan()
+            self._playback_level = None
             self._read_ahead_keys.clear()
         self.session.main_view.redraw_needed = True
 
     def _read_ahead(self) -> None:
-        """Fetch the next timepoints' coarsest-level chunks into the store cache.
+        """Fetch the next timepoints' chunks into the store cache.
 
-        Playback streams only the coarsest level, so that is all there is to
-        prefetch; finer windows would cost hundreds of megabytes per timepoint.
+        Only the coarsest level and the playback level: those are what
+        playback streams, and they were chosen to download in time.
         """
         if self._time_axis is None:
             return
@@ -2872,11 +3103,11 @@ class LodstoneZarrModel(Model):
             self._readahead = ThreadPoolExecutor(max_workers=2, thread_name_prefix="omezarr-readahead")
         datasets = self.ome_zarr_metadata.multiscales.datasets
         upcoming = range(self.time_index + 1, min(self.time_count, self.time_index + 1 + READAHEAD_TIMEPOINTS))
-        for time_index in upcoming:
-            for controller in self.controllers:
-                target = controller.target
-                level = target._context_level
-                window = target._publication_window(level)
+        for time_index, controller in itertools.product(upcoming, self.controllers):
+            target = controller.target
+            levels = dict.fromkeys((target._context_level, self._playback_level))
+            for level in levels:
+                window = None if level is None else target._publication_window(level)
                 if window is None:
                     continue
                 start, stop = list(window.region.start), list(window.region.stop)

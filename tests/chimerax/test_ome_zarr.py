@@ -1443,35 +1443,61 @@ def test_lodstone_context_hiding_with_rotated_levels_keeps_a_rim():
     assert hidden[0, 1:-1, 1:-1].all()
 
 
-def test_lodstone_playback_streams_coarsest_level_and_waits_for_each_timepoint():
+def _playback_model(levels, rate=None):
     from time import perf_counter
     from types import SimpleNamespace
 
-    import src.lodstone_adapter as adapter
+    from src.lodstone_adapter import ThroughputMeter
 
     class Controller:
         def __init__(self):
             self.stream = SimpleNamespace(planner=SimpleNamespace(lod_bias=1.5))
             self.index = (0, -1, -1, -1)
+            self.displayed_axes = (1, 2, 3)
             self.phase = "idle"
+            self.planned_level = 0
+            self.last_view = "view"
             self.replans = 0
+            region = SimpleNamespace(start=(0, 0, 0, 0), stop=(1, 4, 64, 64))
+            self.target = SimpleNamespace(_publication_window=lambda level: SimpleNamespace(region=region))
 
         def request_replan(self):
             self.replans += 1
 
+        def timepoint_bytes(self, level):
+            return None  # Not planned: estimate from the shown window.
+
     model = LodstoneZarrModel.__new__(LodstoneZarrModel)
     controller = Controller()
     model.controllers = [controller]
-    model.session = SimpleNamespace(main_view=SimpleNamespace(redraw_needed=False))
+    model._name = "series"
+    model.source = SimpleNamespace(
+        pyramid=SimpleNamespace(levels=[SimpleNamespace(shape=shape, dtype=np.dtype("u1")) for shape in levels]),
+    )
+    model.session = SimpleNamespace(main_view=SimpleNamespace(redraw_needed=False), logger=SimpleNamespace(info=print))
     model._playing = False
     model._paused_lod_bias = {}
+    model._throughput = ThroughputMeter()
+    if rate is not None:
+        model._throughput.record(rate * 10, 0.0, 10.0)
+    model._playback_level = None
+    model._slow_steps = 0
+    model._step_noted = None
     model._read_ahead_keys = set()
     model._read_ahead = lambda: None
     model._time_axis = 0
     model.time_index = 0
     model._time_changed_at = perf_counter()
+    return model, controller
 
+
+def test_lodstone_playback_streams_coarsest_level_and_waits_for_each_timepoint():
+    import src.lodstone_adapter as adapter
+
+    # Nothing measured yet: play the coarsest level.
+    model, controller = _playback_model([(9, 4, 64, 64), (9, 4, 32, 32)])
     model.set_playing(True)
+    assert model._playback_level == 1
     assert controller.stream.planner.lod_bias == adapter.PLAYBACK_LOD_BIAS
     model.set_playing(False)
     # The user's level of detail comes back, and the view refines.
@@ -1483,6 +1509,89 @@ def test_lodstone_playback_streams_coarsest_level_and_waits_for_each_timepoint()
     assert model.time_loading()
     model._time_changed_at -= adapter.PLAYBACK_MAX_WAIT_S + 1
     assert not model.time_loading()  # Do not stall playback on a slow timepoint.
+
+
+def test_lodstone_playback_level_follows_the_download_rate(monkeypatch):
+    import src.lodstone_adapter as adapter
+
+    monkeypatch.setattr(adapter, "level_lod_bias", lambda levels, view, level: 10.0 * (level + 1))
+    levels = [(9, 4, 256, 256), (9, 4, 128, 128), (9, 4, 64, 64), (9, 4, 32, 32)]
+    # The shown window holds 4 x 64 x 64 bytes at level 0, a quarter of that at level 1.
+    model, controller = _playback_model(levels, rate=4 * 64 * 64 / 4 / adapter.PLAYBACK_STEP_S)
+    model.set_playing(True)
+    assert model._playback_level == 1
+    assert controller.stream.planner.lod_bias == 20.0
+
+    model.set_playing(False)
+    controller.planned_level = 0
+    model, controller = _playback_model(levels, rate=1e9)
+    model.set_playing(True)
+    # Fast enough for what is shown: play at the user's level of detail.
+    assert model._playback_level == 0
+    assert controller.stream.planner.lod_bias == 1.5
+
+    # Timepoints that keep loading slowly step playback coarser.
+    model._playing = True
+    for time_index in range(1, 1 + adapter.PLAYBACK_SLOW_STEPS):
+        model.time_index = time_index
+        controller.index = (time_index, -1, -1, -1)
+        model._time_changed_at -= adapter.PLAYBACK_SLOW_STEP_S + 0.1
+        assert not model.time_loading()
+    assert model._playback_level == 1
+    assert controller.stream.planner.lod_bias == 20.0
+    # Bytes read during playback (mostly read ahead) do not count.
+    model.record_throughput(1e12, 20.0, 21.0)
+    assert model._throughput.rate() == 1e9
+
+
+def test_lodstone_throughput_meter_combines_parallel_streams():
+    from src.lodstone_adapter import ThroughputMeter
+
+    meter = ThroughputMeter(window_s=10.0, min_busy_s=0.5)
+    assert meter.rate() is None
+    meter.record(100, 0.0, 1.0)
+    meter.record(100, 0.0, 1.0)  # A second channel loading at the same time.
+    assert meter.rate() == 200
+    meter.record(0, 5.0, 6.0)  # Waiting for data counts as loading time.
+    assert meter.rate() == 100
+    meter.record(2000, 6.0, 26.0)
+    assert meter.rate() == 2200 / 22  # Older loading fades proportionally.
+
+
+def test_lodstone_playback_level_picks_the_finest_level_that_keeps_up():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import TileKey, playback_level, tiles_bytes, window_timepoint_bytes
+
+    costs = [800, 200, 50]
+    asked = []
+
+    def cost(level):
+        asked.append(level)
+        return costs[level]
+
+    assert playback_level(cost, None, 0, 2) == 2
+    assert asked == []  # Nothing to compare against: no planning.
+    assert playback_level(cost, 1000, 0, 2) == 0
+    assert playback_level(cost, 300, 0, 2) == 1
+    assert playback_level(cost, 300, 2, 2) == 2  # Never finer than shown.
+    assert playback_level(cost, 10, 0, 2) == 2
+    assert 2 not in asked  # The coarsest level is the fallback anyway.
+
+    tile = SimpleNamespace(
+        key=TileKey(1, (0, 0), (-1, -1, -1)),
+        region=SimpleNamespace(start=(3, 0, 0), stop=(4, 16, 8)),
+    )
+    other = SimpleNamespace(key=TileKey(0, (0, 0), (-1, -1, -1)), region=tile.region)
+    assert tiles_bytes([tile, tile, other], 1, (1, 2), 2) == 2 * 16 * 8 * 2
+
+    levels = [SimpleNamespace(shape=shape, dtype=np.dtype("u2")) for shape in [(8, 100, 100), (8, 50, 50)]]
+    region = SimpleNamespace(start=(0, 0, 0), stop=(8, 40, 40))
+    assert window_timepoint_bytes(levels, (1, 2), 0, region, 0) == 40 * 40 * 2
+    assert window_timepoint_bytes(levels, (1, 2), 0, region, 1) == 20 * 20 * 2
+    assert window_timepoint_bytes(levels, (1, 2), 0, None, 1) == 50 * 50 * 2
+    wide = SimpleNamespace(start=(0, 0, 0), stop=(8, 400, 400))  # Clipped to the level.
+    assert window_timepoint_bytes(levels, (1, 2), 0, wide, 1) == 50 * 50 * 2
 
 
 def test_lodstone_read_ahead_reads_chunk_by_chunk():
