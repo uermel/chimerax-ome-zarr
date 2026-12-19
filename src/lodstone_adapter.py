@@ -1751,6 +1751,68 @@ def _region_in_level(
     return Region(start, stop)
 
 
+def _mask_occupied_context_separable(
+    masked: np.ndarray,
+    context: PreparedPublication,
+    focus: PreparedPublication,
+    displayed_axes: tuple[int, ...],
+    context_from_focus: np.ndarray,
+    base: np.ndarray,
+    flatten_axis: int | None,
+) -> bool:
+    """Block-wise ``_mask_occupied_context`` for axis-aligned level transforms.
+
+    Each displayed axis maps to the context on its own, so the occupied
+    context samples are an OR-reduction of the focus occupancy over runs of
+    focus samples sharing a context index. Returns False if the transform is
+    not axis-aligned with increasing scale.
+    """
+    ndim = focus.region.ndim
+    data = focus.array
+    if data.ndim != len(displayed_axes):
+        return False
+    displayed = list(displayed_axes)
+    for axis in displayed:
+        others = [column for column in displayed if column != axis]
+        if np.any(context_from_focus[axis, others] != 0) or context_from_focus[axis, axis] <= 0:
+            return False
+    constant = base.copy()
+    constant[displayed] = 0.0
+    crops, runs, selections = [], [], []
+    for local_axis, axis in enumerate(displayed):
+        size = masked.shape[local_axis]
+        if axis == flatten_axis:
+            indices = np.zeros(data.shape[local_axis], dtype=np.int64)
+        else:
+            offset = float(context_from_focus[axis, :ndim] @ constant + context_from_focus[axis, ndim])
+            positions = base[axis] + np.arange(data.shape[local_axis], dtype=np.float64)
+            indices = np.floor(context_from_focus[axis, axis] * positions + offset).astype(np.int64)
+            indices -= context.region.start[axis]
+        keep = np.flatnonzero((indices >= 0) & (indices < size))
+        if not len(keep):
+            return True
+        indices = indices[keep[0] : keep[-1] + 1]
+        starts = np.flatnonzero(np.r_[True, indices[1:] != indices[:-1]])
+        crops.append(slice(int(keep[0]), int(keep[-1]) + 1))
+        runs.append(starts)
+        selections.append(indices[starts])
+    occupied = data[tuple(crops)] != 0
+    # Reduce the most-shrinking axes first; axes without shrinkage need none.
+    order = sorted(range(len(runs)), key=lambda local_axis: len(runs[local_axis]) / occupied.shape[local_axis])
+    for local_axis in order:
+        if len(runs[local_axis]) != occupied.shape[local_axis]:
+            occupied = np.logical_or.reduceat(occupied, runs[local_axis], axis=local_axis)
+    if all(len(selection) == 1 or np.all(np.diff(selection) == 1) for selection in selections):
+        block = tuple(slice(int(selection[0]), int(selection[-1]) + 1) for selection in selections)
+        masked[block][occupied] = 0
+        return True
+    block = np.ix_(*selections)
+    region = masked[block]
+    region[occupied] = 0
+    masked[block] = region
+    return True
+
+
 def _mask_occupied_context(
     masked: np.ndarray,
     context: PreparedPublication,
@@ -1768,6 +1830,8 @@ def _mask_occupied_context(
     ndim = focus.region.ndim
     base = np.asarray(focus.region.start, dtype=np.float64) + 0.5
     data = focus.array
+    if _mask_occupied_context_separable(masked, context, focus, displayed_axes, context_from_focus, base, flatten_axis):
+        return
     for leading in range(data.shape[0]):
         occupied = np.argwhere(data[leading] != 0)
         if not len(occupied):

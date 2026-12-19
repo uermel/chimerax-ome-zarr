@@ -1397,6 +1397,40 @@ def test_lodstone_in_place_refresh_rebuilds_multichannel_blend():
     assert calls == ["grid"]
 
 
+@pytest.mark.parametrize("flatten_axis", [None, 2])
+def test_lodstone_blockwise_context_mask_matches_per_sample_mask(monkeypatch, flatten_axis):
+    import src.lodstone_adapter as adapter
+    from src.lodstone_adapter import PreparedPublication
+
+    def publication(region, array, scale, shift):
+        transform = np.eye(5)
+        transform[1:4, 1:4] = np.diag(scale)
+        transform[1:4, 4] = shift
+        return PreparedPublication(1, 0, 0, region, array, transform, None, array.nbytes, None, "test")
+
+    rng = np.random.default_rng(3)
+    focus_array = (rng.random((10, 12, 14)) > 0.7).astype(np.uint8)
+    if flatten_axis is not None:
+        focus_array = focus_array[:, :1, :].copy()
+    focus_region = Region(
+        (0, 3, 5, 7),
+        (1, 3 + focus_array.shape[0], 5 + focus_array.shape[1], 7 + focus_array.shape[2]),
+    )
+    context_shape = (7, 1, 9) if flatten_axis is not None else (7, 8, 9)
+    context_region = Region((0, 1, 2, 3), (1, 1 + context_shape[0], 2 + context_shape[1], 3 + context_shape[2]))
+    focus = publication(focus_region, focus_array, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
+    context = publication(context_region, np.ones(context_shape, np.uint8), (2.0, 2.0, 2.0), (0.5, -1.0, 1.0))
+
+    fast = context.array.copy()
+    adapter._mask_occupied_context(fast, context, focus, (1, 2, 3), flatten_axis=flatten_axis)
+    monkeypatch.setattr(adapter, "_mask_occupied_context_separable", lambda *args: False)
+    reference = context.array.copy()
+    adapter._mask_occupied_context(reference, context, focus, (1, 2, 3), flatten_axis=flatten_axis)
+
+    assert np.count_nonzero(reference == 0) > 0
+    np.testing.assert_array_equal(fast, reference)
+
+
 def test_lodstone_controller_skips_coverage_equivalent_plan_submissions():
     key0 = TileKey(0, (0, 0, 0), (-1, -1, -1))
     key1 = TileKey(0, (0, 0, 1), (-1, -1, -1))
