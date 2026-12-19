@@ -1485,6 +1485,16 @@ def test_lodstone_playback_streams_coarsest_level_and_waits_for_each_timepoint()
     assert not model.time_loading()  # Do not stall playback on a slow timepoint.
 
 
+def test_lodstone_read_ahead_reads_chunk_by_chunk():
+    from src.lodstone_adapter import _chunk_selections
+
+    pieces = list(_chunk_selections((slice(3, 4), slice(0, 5), slice(2, 9)), (1, 4, 4)))
+
+    assert pieces[0] == (slice(3, 4), slice(0, 4), slice(2, 4))
+    assert pieces[-1] == (slice(3, 4), slice(4, 5), slice(8, 9))
+    assert len(pieces) == 6
+
+
 def test_lodstone_controller_skips_coverage_equivalent_plan_submissions():
     key0 = TileKey(0, (0, 0, 0), (-1, -1, -1))
     key1 = TileKey(0, (0, 0, 1), (-1, -1, -1))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
 import math
 from collections import deque
 from collections.abc import Collection, Sequence
@@ -1774,6 +1775,15 @@ def _initial_image_levels(array: np.ndarray):
     return [(low, 0.0), (max(mid, low), 0.8), (high, 1.0)]
 
 
+def _chunk_selections(selection: tuple[slice, ...], chunks: tuple[int, ...]):
+    """Split a box selection into pieces aligned to the array's chunks."""
+    ranges = []
+    for part, chunk in zip(selection, chunks, strict=True):
+        edges = [part.start, *range((part.start // chunk + 1) * chunk, part.stop, chunk), part.stop]
+        ranges.append([slice(low, high) for low, high in zip(edges[:-1], edges[1:], strict=True)])
+    yield from itertools.product(*ranges)
+
+
 def _grid_values_changed(grid: object, volume: object) -> None:
     """Tell ChimeraX a streamed grid's values were replaced in place.
 
@@ -2768,7 +2778,11 @@ class LodstoneZarrModel(Model):
         self.session.main_view.redraw_needed = True
 
     def _read_ahead(self) -> None:
-        """Fetch the next timepoints' chunks, at the levels and region shown, into the store cache."""
+        """Fetch the next timepoints' coarsest-level chunks into the store cache.
+
+        Playback streams only the coarsest level, so that is all there is to
+        prefetch; finer windows would cost hundreds of megabytes per timepoint.
+        """
         if self._time_axis is None:
             return
         if self._readahead is None:
@@ -2778,29 +2792,31 @@ class LodstoneZarrModel(Model):
         for time_index in upcoming:
             for controller in self.controllers:
                 target = controller.target
-                levels = {target._context_level, controller.planned_level}
-                for level in sorted(level for level in levels if level is not None):
-                    window = target._publication_window(level)
-                    if window is None:
-                        continue
-                    start, stop = list(window.region.start), list(window.region.stop)
-                    start[self._time_axis], stop[self._time_axis] = time_index, time_index + 1
-                    key = (level, tuple(start), tuple(stop))
-                    if key in self._read_ahead_keys:
-                        continue
-                    if len(self._read_ahead_keys) > 4096:
-                        self._read_ahead_keys.clear()
-                    self._read_ahead_keys.add(key)
-                    path = datasets[level].path
-                    selection = tuple(slice(low, high) for low, high in zip(start, stop, strict=True))
-                    self._readahead.submit(self._read_ahead_region, path, selection, time_index)
+                level = target._context_level
+                window = target._publication_window(level)
+                if window is None:
+                    continue
+                start, stop = list(window.region.start), list(window.region.stop)
+                start[self._time_axis], stop[self._time_axis] = time_index, time_index + 1
+                key = (level, tuple(start), tuple(stop))
+                if key in self._read_ahead_keys:
+                    continue
+                if len(self._read_ahead_keys) > 4096:
+                    self._read_ahead_keys.clear()
+                self._read_ahead_keys.add(key)
+                selection = tuple(slice(low, high) for low, high in zip(start, stop, strict=True))
+                self._readahead.submit(self._read_ahead_region, datasets[level].path, selection, time_index)
 
     def _read_ahead_region(self, path: str, selection, time_index: int) -> None:
-        if self.deleted or not self._playing or time_index <= self.time_index:
-            return  # Already shown or no longer playing.
         with contextlib.suppress(Exception):
-            # Reading through the cached store keeps the encoded chunks for the stream.
-            self.group[path][selection]
+            array = self.group[path]
+            # Chunk by chunk, so stopping playback or passing the timepoint
+            # frees the connection for the stream at once.
+            for piece in _chunk_selections(selection, array.chunks):
+                if self.deleted or not self._playing or time_index <= self.time_index:
+                    return
+                # Reading through the cached store keeps the encoded chunks for the stream.
+                array[piece]
 
     def set_planes(self, planes: dict[int, int]) -> None:
         """Stream exactly ``planes`` (data axis -> finest index), reusing streams on unchanged axes."""
