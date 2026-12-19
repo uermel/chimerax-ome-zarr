@@ -1030,6 +1030,53 @@ def test_lodstone_proxy_planes_follow_orthoplanes_and_single_planes():
     assert model._proxy_planes(proxy("full region", (False,) * 3, (0, 0, 0), full)) is None
 
 
+def test_lodstone_unstreamed_image_modes_return_to_streamed_planes():
+    # Tilted slabs and box faces need data off the streamed planes; the proxy
+    # goes back to what is streamed instead of drawing an empty slab.
+    from types import SimpleNamespace
+
+    model = _plane_model()
+    model._name = "cell"
+    model.slice_axis, model.slice_index = 0, 40
+    model._syncing_region = False
+    messages = []
+    model.session = SimpleNamespace(logger=SimpleNamespace(status=lambda message, **_kw: messages.append(message)))
+    model.set_planes = lambda planes: pytest.fail("an unstreamed mode must not change the streams")
+
+    class Proxy:
+        def __init__(self):
+            self.rendering_options = SimpleNamespace(
+                image_mode="tilted slab",
+                orthoplanes_shown=(False,) * 3,
+                orthoplane_positions=(1, 2, 3),
+            )
+            self.region = ((0, 0, 0), (99, 99, 99), (4, 4, 4))
+            self.data = SimpleNamespace(size=(5000, 3000, 100))
+
+        def set_parameters(self, **options):
+            for name, value in options.items():
+                setattr(self.rendering_options, name, value)
+
+        def new_region(self, ijk_min, ijk_max, ijk_step, **_kw):
+            self.region = (tuple(ijk_min), tuple(ijk_max), tuple(ijk_step))
+
+    single = Proxy()
+    model.planes = {0: 40}
+    LodstoneZarrModel._proxy_changed(model, single, "rendering options changed")
+    assert single.rendering_options.image_mode == "full region"
+    # The overview step returns to the proxy's normal in-plane sampling.
+    assert single.region == ((0, 0, 40), (99, 99, 40), (5, 5, 1))
+    assert "tilted slab is not available" in messages[-1]
+
+    ortho = Proxy()
+    ortho.rendering_options.image_mode = "box faces"
+    model.planes = {0: 40, 2: 7}
+    LodstoneZarrModel._proxy_changed(model, ortho, "rendering options changed")
+    assert ortho.rendering_options.image_mode == "orthoplanes"
+    assert ortho.rendering_options.orthoplanes_shown == (True, False, True)
+    assert ortho.rendering_options.orthoplane_positions == (7, 2, 40)
+
+
 def test_lodstone_set_planes_reuses_moves_and_closes_axis_streams():
     from types import SimpleNamespace
 

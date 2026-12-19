@@ -45,6 +45,8 @@ DEFAULT_MAX_FOCUS_DIMENSION = 512
 # A single plane is cheap to draw, so a slice can use a window as large as the
 # screen; 3-D rendering cost grows with the cube of the focus extent.
 DEFAULT_MAX_SLICE_DIMENSION = 2048
+# ChimeraX image modes that need data off the streamed axis-aligned planes.
+UNSTREAMED_IMAGE_MODES = frozenset({"tilted slab", "box faces"})
 SLICE_BLOCK_EXTENT = 256
 BOUNDS_SAMPLES = 64
 SLICE_CONTRAST_PERCENTILES = (0.5, 99.5)
@@ -1937,6 +1939,8 @@ class LodstoneVolumeController:
 class LodstoneZarrModel(Model):
     """Camera-driven progressive OME-Zarr model backed by Lodstone."""
 
+    _proxy_was_orthoplanes: dict | None = None
+
     def __init__(
         self,
         name: str,
@@ -2004,6 +2008,7 @@ class LodstoneZarrModel(Model):
         self.runtime = Runtime(compute_workers=2)
         self.proxies = []
         self._syncing_region = False
+        self._proxy_was_orthoplanes = {}
         self._gpu_budget = gpu_budget
         self._time_axis, self._channel_axis = time_axis, channel_axis
         self._selected_time = selected_time
@@ -2166,6 +2171,9 @@ class LodstoneZarrModel(Model):
             return
         if change not in {"region changed", "rendering options changed", "display style changed"}:
             return
+        if proxy.rendering_options.image_mode in UNSTREAMED_IMAGE_MODES:
+            self._restore_proxy_mode(proxy)
+            return
         planes = self._proxy_planes(proxy)
         if planes is None:
             if change == "region changed":
@@ -2173,7 +2181,46 @@ class LodstoneZarrModel(Model):
                     f"{self.name}: streaming shows single planes or orthoplanes; use the plane slider to move them.",
                 )
             return
+        if self._proxy_was_orthoplanes is None:
+            self._proxy_was_orthoplanes = {}
+        self._proxy_was_orthoplanes[id(proxy)] = proxy.rendering_options.image_mode == "orthoplanes"
         self.set_planes(planes)
+
+    def _restore_proxy_mode(self, proxy) -> None:
+        """Undo a switch to an image mode streaming cannot show (tilted slab, box faces).
+
+        Lodstone streams axis-aligned planes, so the proxy returns to the
+        planes being streamed and the streamed levels stay as they are.
+        """
+        mode = proxy.rendering_options.image_mode
+        self._syncing_region = True
+        try:
+            if len(self.planes) > 1 or (self._proxy_was_orthoplanes or {}).get(id(proxy), False):
+                shown = [False, False, False]
+                positions = list(proxy.rendering_options.orthoplane_positions)
+                for axis, index in self.planes.items():
+                    shown[self._xyz_axis(axis)] = True
+                    positions[self._xyz_axis(axis)] = index
+                proxy.set_parameters(
+                    image_mode="orthoplanes",
+                    orthoplanes_shown=tuple(shown),
+                    orthoplane_positions=tuple(positions),
+                )
+            else:
+                proxy.set_parameters(image_mode="full region")
+                axis = self._xyz_axis(self.slice_axis)
+                ijk_min, ijk_max, ijk_step = (list(values) for values in proxy.region)
+                ijk_min[axis] = ijk_max[axis] = self.slice_index
+                # The slab setup coarsened the step to fit a 3-D region.
+                in_plane = max(size for xyz, size in enumerate(proxy.data.size) if xyz != axis)
+                ijk_step = [max(1, -(-in_plane // PROXY_PLANE_SAMPLES))] * 3
+                ijk_step[axis] = 1
+                proxy.new_region(ijk_min, ijk_max, ijk_step, adjust_step=False, adjust_voxel_limit=False)
+        finally:
+            self._syncing_region = False
+        self.session.logger.status(
+            f"{self.name}: streamed images show single planes or orthoplanes; {mode} is not available.",
+        )
 
     @property
     def plane_count(self) -> int | None:
