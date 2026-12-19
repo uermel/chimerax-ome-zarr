@@ -51,6 +51,10 @@ UNSTREAMED_IMAGE_MODES = frozenset({"tilted slab", "box faces"})
 # An empty proxy's image levels until streamed data provides real ones: its
 # zeros fall below the first level and draw nothing.
 PROXY_PLACEHOLDER_LEVELS = ((1.0, 0.0), (2.0, 1.0))
+VOLUME_BLOCK_SHAPE = (64, 128, 128)
+# Most bytes of whole chunks one block may need before it can be shown.
+MAX_BLOCK_FETCH_BYTES = 16 * 1024**2
+LAYOUT_HAS_LEVEL_BLOCK_SHAPES = "level_block_shapes" in getattr(Layout, "__dataclass_fields__", {})
 # Time-series playback: stream only the coarsest level so each timepoint loads
 # quickly (detail follows once playback stops), wait (at most this long) for a
 # timepoint to load before showing the next, and fetch the following
@@ -396,11 +400,18 @@ class ChimeraXVolumeTarget:
                 add_callback(self._volume_changed)
 
     def layout(self, view, pyramid) -> Layout:
+        block_shape = VOLUME_BLOCK_SHAPE if self.slice_axis is None else (SLICE_BLOCK_EXTENT,) * 2
+        options = {}
+        if LAYOUT_HAS_LEVEL_BLOCK_SHAPES:
+            # Thinner blocks where a level's chunks are thin, so one block
+            # never waits on hundreds of megabytes of whole chunks.
+            options["level_block_shapes"] = self._level_block_shapes(pyramid, block_shape)
         return Layout(
             kind="dense",
             # Logical focus blocks remain small while Stream's native-chunk
             # cache coalesces the larger underlying Zarr chunk reads.
-            block_shape=(64, 128, 128) if self.slice_axis is None else (SLICE_BLOCK_EXTENT,) * 2,
+            block_shape=block_shape,
+            **options,
             mixed_lod=True,
             memory_limit=min(
                 self.gpu_budget,
@@ -422,6 +433,15 @@ class ChimeraXVolumeTarget:
             focus_depth_weight=0.5,
             focus_depth_target=0.5,
         )
+
+    def _level_block_shapes(self, pyramid, block_shape):
+        key = (id(pyramid), block_shape)
+        cached = getattr(self, "_level_block_shapes_cache", None)
+        if cached is None or cached[0] != key:
+            shapes = level_block_shapes(pyramid, self.displayed_axes, block_shape)
+            cached = (key, shapes)
+            self._level_block_shapes_cache = cached
+        return cached[1]
 
     def register_plan(self, plan, request_epoch: int, reason: str) -> None:
         with self._state_lock:
@@ -1773,6 +1793,66 @@ def _initial_image_levels(array: np.ndarray):
     if not high > low:
         return [(low, 1.0), (low + 1.0, 1.0)]
     return [(low, 0.0), (max(mid, low), 0.8), (high, 1.0)]
+
+
+def _block_fetch_bytes(block, chunks, extent, chunk_scale: int) -> int:
+    """Bytes of the whole chunks a block touches (``chunk_scale``: hidden-axis chunk extent times item size)."""
+    return chunk_scale * math.prod(
+        min(math.ceil(size / chunk) * chunk, math.ceil(full / chunk) * chunk)
+        for size, chunk, full in zip(block, chunks, extent, strict=True)
+    )
+
+
+def level_block_shapes(
+    pyramid,
+    displayed_axes: tuple[int, ...],
+    block_shape: tuple[int, ...],
+    *,
+    max_fetch_bytes: int = MAX_BLOCK_FETCH_BYTES,
+) -> tuple[tuple[int, ...] | None, ...] | None:
+    """Per-level block shapes that keep each block's chunk reads small.
+
+    A block needs every chunk it touches in full. Where a level's chunks are
+    thin (one plane per chunk, say), a default block spans many whole chunks
+    and waits on hundreds of megabytes before it can be shown. Shrink such
+    blocks along the axis spanning the most chunks, then let them grow
+    within a chunk (free: those bytes are read anyway) back towards the
+    default block volume. Levels whose default blocks are fine get ``None``.
+    """
+    shapes = []
+    for level in pyramid.levels:
+        chunks, shape = level.chunks, level.shape
+        hidden_axes = [axis for axis in range(len(shape)) if axis not in displayed_axes]
+        hidden = math.prod(int(chunks[axis]) for axis in hidden_axes)
+        native = [int(chunks[axis]) for axis in displayed_axes]
+        extent = [int(shape[axis]) for axis in displayed_axes]
+        itemsize = np.dtype(level.dtype).itemsize
+
+        def fetch(block, hidden=hidden, itemsize=itemsize, native=native, extent=extent):
+            return _block_fetch_bytes(block, native, extent, hidden * itemsize)
+
+        default = [min(size, full) for size, full in zip(block_shape, extent, strict=True)]
+        block = list(default)
+        while fetch(block) > max_fetch_bytes:
+            spans = [math.ceil(size / chunk) for size, chunk in zip(block, native, strict=True)]
+            axis = max(range(len(block)), key=lambda index: spans[index])
+            if spans[axis] <= 1:
+                break  # Every axis already sits within one chunk.
+            block[axis] = max(native[axis], block[axis] // 2)
+        if block != default:
+            target = math.prod(default)
+            while math.prod(block) < target:
+                grow = [
+                    index
+                    for index in range(len(block))
+                    if block[index] * 2 <= min(native[index], extent[index], 4 * block_shape[index])
+                ]
+                if not grow:
+                    break
+                axis = min(grow, key=lambda index: block[index] / native[index])
+                block[axis] *= 2
+        shapes.append(None if block == default else tuple(block))
+    return tuple(shapes) if any(shape is not None for shape in shapes) else None
 
 
 def _chunk_selections(selection: tuple[slice, ...], chunks: tuple[int, ...]):

@@ -1495,6 +1495,30 @@ def test_lodstone_read_ahead_reads_chunk_by_chunk():
     assert len(pieces) == 6
 
 
+def test_lodstone_blocks_stay_within_thin_chunks():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import level_block_shapes
+
+    def pyramid(*levels):
+        return SimpleNamespace(
+            levels=[SimpleNamespace(shape=shape, chunks=chunks, dtype=np.dtype("u2")) for shape, chunks in levels],
+        )
+
+    # One 2048 x 2332 plane per chunk at full resolution, as in many
+    # light-microscopy time-lapses: a 64-plane block would need 600 MB.
+    planes = pyramid(
+        ((10, 2, 150, 2048, 2332), (1, 1, 1, 2048, 2332)),
+        ((10, 2, 150, 256, 291), (1, 1, 64, 256, 291)),
+    )
+    assert level_block_shapes(planes, (2, 3, 4), (64, 128, 128)) == ((1, 512, 512), None)
+    # A slice of the same data reads one plane per block anyway.
+    assert level_block_shapes(planes, (3, 4), (256, 256)) is None
+
+    cubes = pyramid(((512, 512, 512), (64, 64, 64)))
+    assert level_block_shapes(cubes, (0, 1, 2), (64, 128, 128)) is None
+
+
 def test_lodstone_controller_skips_coverage_equivalent_plan_submissions():
     key0 = TileKey(0, (0, 0, 0), (-1, -1, -1))
     key1 = TileKey(0, (0, 0, 1), (-1, -1, -1))
