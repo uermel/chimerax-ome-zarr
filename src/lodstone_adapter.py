@@ -596,6 +596,9 @@ class ChimeraXVolumeTarget:
                 values_changed()
             self.resources[window] = (array, grid, volume)
             self._publication_context[volume] = replace(previous, array=array, bytes=array.nbytes)
+            if self._display_state is None and self.slice_axis is None:
+                # Default levels follow the data while it loads.
+                self._update_thresholds(window, None, final=False)
             self.redraw()
             return
         publication = PreparedPublication(
@@ -634,7 +637,7 @@ class ChimeraXVolumeTarget:
             if old_resource is not None and not self._is_front_volume(old_resource[2]):
                 self._timed_delete(old_resource[2], publication)
             self._link_channel_volumes(publication.level)
-            self._update_thresholds(window, publication.value_range)
+            self._update_thresholds(window, publication.value_range, final=publication.reason != "progress")
             self._schedule_snapshot_publish(window, volume, publication)
             self._record_timing(
                 "phase_complete",
@@ -1478,10 +1481,33 @@ class ChimeraXVolumeTarget:
         self,
         window: ResidentWindow,
         value_range: tuple[float, float] | None,
+        *,
+        final: bool = True,
     ) -> None:
         volume = self.resources[window][2]
         if self._display_state is not None:
             self._apply_display_state(volume, self._display_state)
+            return
+        if self.slice_axis is None and hasattr(volume, "default_rgba"):
+            # Rendered in depth, a ramp from zero (OMERO windows usually start
+            # there) lets dim background add up to an opaque box. Use
+            # ChimeraX's histogram-based default levels, as non-streamed
+            # images do, from loaded (nonzero) samples only: a partly loaded
+            # window is mostly zeros.
+            levels = _initial_image_levels(window.data)
+            if levels is None:
+                return
+            from chimerax.map.volume import saturate_rgba
+
+            colors = [saturate_rgba(volume.default_rgba)] * len(levels)
+            guarded = self._synchronizing_display
+            self._synchronizing_display = True
+            try:
+                volume.set_parameters(image_levels=levels, image_colors=colors)
+            finally:
+                self._synchronizing_display = guarded
+            if final:
+                self._remember_display_state(volume)
             return
         omero = self.metadata.omero
         if omero and self.channel_index < len(omero.channels):
@@ -1509,6 +1535,10 @@ class ChimeraXVolumeTarget:
                 else:
                     levels, colors = [(low, 1.0), (high, 1.0)], [black, white]
                 volume.set_parameters(image_levels=levels, image_colors=colors)
+        self._remember_display_state(volume)
+
+    def _remember_display_state(self, volume) -> None:
+        """Keep ``volume``'s display for every level and show it on the proxy."""
         state = self._capture_display_state(volume)
         if state is not None:
             self._display_state = state
@@ -1565,6 +1595,25 @@ class ChimeraXVolumeTarget:
             )
         finally:
             self._synchronizing_display = guarded
+
+
+def _initial_image_levels(array: np.ndarray):
+    """ChimeraX's default image levels (``Volume.initial_image_levels``) over nonzero samples.
+
+    Brightness ramps from 0 at the 10th percentile to 0.8 at the 99th and 1 at
+    the maximum. Returns ``None`` when nothing is loaded yet.
+    """
+    values = np.asarray(array)
+    values = values[values != 0]
+    if values.size == 0:
+        return None
+    if values.size > 1_000_000:
+        values = values[:: values.size // 1_000_000]
+    low, mid = (float(value) for value in np.quantile(values, (0.10, 0.99)))
+    high = float(values.max())
+    if not high > low:
+        return [(low, 1.0), (low + 1.0, 1.0)]
+    return [(low, 0.0), (max(mid, low), 0.8), (high, 1.0)]
 
 
 def _region_in_level(
@@ -2107,6 +2156,9 @@ class LodstoneZarrModel(Model):
                 chosen = axis
         if chosen is None:
             chosen = self.slice_axis if self.slice_axis in self.streams else next(iter(self.streams), None)
+        if chosen is None:
+            # A 3-D image draws only its streamed levels; the proxy stays empty.
+            return None
         stream = self.streams.get(chosen)
         if not stream or channel_index >= len(stream):
             return None
@@ -2146,6 +2198,12 @@ class LodstoneZarrModel(Model):
             "time" in axes_types,
             name,
         )
+        if not proxy.image_levels:
+            # Until streamed data sets real levels, keep the empty proxy's
+            # zeros below the first level so it draws nothing; ChimeraX's
+            # defaults from all-zero data draw an opaque box. Set before any
+            # stream listens to the proxy, so it is not taken as a user choice.
+            proxy.set_parameters(image_levels=[(1.0, 0.0), (2.0, 1.0)])
         ijk_min, ijk_max = [0, 0, 0], [size - 1 for size in size_xyz]
         sample_step = max(1, -(-max(size_xyz[:2]) // PROXY_PLANE_SAMPLES))
         ijk_step = [sample_step, sample_step, sample_step]

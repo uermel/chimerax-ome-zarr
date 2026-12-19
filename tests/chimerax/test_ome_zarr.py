@@ -716,7 +716,12 @@ def test_lodstone_target_keeps_coarse_context_and_user_contrast(monkeypatch):
     target.phase_complete(None, plan, 0, target.stage_phase(None, plan, 0))
     context_window, (_base, context_grid, context_volume) = target._front_resources[1]
     assert context_volume.display
-    assert context_volume.image_levels == [(1.0, 0.0), (64.0, 1.0)]
+    # ChimeraX's default image levels: dark at the 10th percentile, 0.8 at the
+    # 99th, full at the maximum, so dim background does not fill the box.
+    low, mid, high = context_volume.image_levels
+    assert low == (pytest.approx(np.quantile(coarse, 0.10)), 0.0)
+    assert mid == (pytest.approx(np.quantile(coarse, 0.99)), 0.8)
+    assert high == (64.0, 1.0)
 
     target.phase_complete(None, plan, 1, target.stage_phase(None, plan, 1))
     _focus_window, (_focus, _focus_grid, focus_volume) = target._front_resources[0]
