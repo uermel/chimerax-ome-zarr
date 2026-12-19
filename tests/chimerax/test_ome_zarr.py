@@ -1005,6 +1005,120 @@ def test_lodstone_volume_deletion_is_idempotent():
     assert not volume.session._volume_update_manager._displayed_volumes_to_update
 
 
+def _plane_model():
+    from types import SimpleNamespace
+
+    model = LodstoneZarrModel.__new__(LodstoneZarrModel)
+    model.ome_zarr_metadata = SimpleNamespace(multiscales=SimpleNamespace(spatial_indices=(0, 1, 2)))
+    return model
+
+
+def test_lodstone_proxy_planes_follow_orthoplanes_and_single_planes():
+    from types import SimpleNamespace
+
+    model = _plane_model()
+
+    def proxy(mode, shown, positions, region):
+        rendering = SimpleNamespace(image_mode=mode, orthoplanes_shown=shown, orthoplane_positions=positions)
+        return SimpleNamespace(rendering_options=rendering, region=(*region, (1, 1, 1)))
+
+    full = ((0, 0, 0), (9, 9, 9))
+    # ChimeraX orders orthoplanes x, y, z; data axes are z, y, x.
+    assert model._proxy_planes(proxy("orthoplanes", (True, False, True), (5, 6, 7), full)) == {2: 5, 0: 7}
+    assert model._proxy_planes(proxy("full region", (False,) * 3, (0, 0, 0), ((0, 0, 4), (9, 9, 4)))) == {0: 4}
+    assert model._proxy_planes(proxy("full region", (False,) * 3, (0, 0, 0), ((3, 0, 0), (3, 9, 9)))) == {2: 3}
+    assert model._proxy_planes(proxy("full region", (False,) * 3, (0, 0, 0), full)) is None
+
+
+def test_lodstone_set_planes_reuses_moves_and_closes_axis_streams():
+    from types import SimpleNamespace
+
+    events = []
+
+    class Target:
+        def __init__(self, axis, index):
+            self.slice_axis, self.slice_index = axis, index
+            self.channel_index = 0
+            self._display_state = f"state-{axis}"
+
+        def plane_changed(self):
+            events.append(("plane", self.slice_axis, self.slice_index))
+
+        def close(self):
+            events.append(("close target", self.slice_axis))
+
+    class Controller:
+        def __init__(self, axis, index):
+            self.target = Target(axis, index)
+            self.index = [None, None, None]
+
+        def set_index(self, selection):
+            events.append(("index", self.target.slice_axis, tuple(selection)))
+
+        def close(self):
+            events.append(("close", self.target.slice_axis))
+
+    model = _plane_model()
+    model.source = SimpleNamespace(pyramid=SimpleNamespace(levels=[SimpleNamespace(shape=(100, 200, 300))]))
+    model.session = SimpleNamespace(main_view=SimpleNamespace(redraw_needed=False))
+    model.report_stream_status = lambda: None
+    created = []
+
+    def create_stream(axis, index, stream_axes=None, display_states=None):
+        created.append((axis, index, display_states))
+        return [Controller(axis, index)]
+
+    model._create_stream = create_stream
+    model.slice_axis, model.slice_index = 0, 50
+    model.planes = {0: 50}
+    model.streams = {0: [Controller(0, 50)]}
+    model._update_controllers()
+
+    # Orthoplanes: keep the z stream (moved), add y and x streams.
+    model.set_planes({0: 60, 1: 70, 2: 999})
+    assert [(axis, index) for axis, index, _states in created] == [(1, 70), (2, 299)]
+    assert created[0][2] == {0: "state-0"}
+    assert ("plane", 0, 60) in events and ("index", 0, (60, None, None)) in events
+    assert set(model.streams) == {0, 1, 2} and len(model.controllers) == 3
+    assert (model.slice_axis, model.slice_index) == (0, 60)
+
+    # Back to a single plane along x: the other streams close.
+    events.clear()
+    model.set_planes({2: 10})
+    assert set(model.streams) == {2}
+    assert {("close", 0), ("close target", 0), ("close", 1), ("close target", 1)} <= set(events)
+    assert (model.slice_axis, model.slice_index) == (2, 10)
+
+
+def test_lodstone_planes_present_levels_independently():
+    activated = []
+
+    class Target:
+        def __init__(self, axis):
+            self.slice_axis = axis
+            self._back_resources = {}
+            self._context_level = 3
+
+        def _activate_back(self, level):
+            self._back_resources.pop(level)
+            activated.append(self.slice_axis)
+
+        def _flush_deferred_retired(self):
+            pass
+
+    targets = [Target(0), Target(2)]
+    model = type("StreamingModel", (), {})()
+    model.controllers = [type("Controller", (), {"target": target})() for target in targets]
+    model.session = type("Session", (), {"main_view": type("MainView", (), {"redraw_needed": False})()})()
+    model.dispatcher = lambda callback: None
+    targets[0]._back_resources[1] = (object(), object())
+
+    # The x plane has nothing at level 1 yet; that must not hold back z.
+    LodstoneZarrModel.present_lodstone_level(model, 1, targets[0])
+
+    assert activated == [0]
+
+
 def test_lodstone_multichannel_back_buffers_switch_before_fronts_retire():
     events = []
 

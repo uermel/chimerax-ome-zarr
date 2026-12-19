@@ -94,6 +94,17 @@ are retired. Camera replanning uses a short trailing debounce and LOD hysteresis
 pyramid levels to reach the camera-selected target sooner. Explicit `scales`, associated `labels`, and time series are
 not combined with this mode yet.
 
+Large 3D images, such as FIB-SEM stacks, can stream single planes instead of the whole volume:
+
+```chimerax
+open ngff:https://example.org/image.zarr streaming true plane z
+```
+
+The model's volume behaves like a regular ChimeraX plane: move it with the Volume Viewer plane slider, the
+"move planes" mouse mode, or `omezarr plane #1 index 100` / `step -5`. Switching the volume to orthoplanes (Volume
+Viewer, or `volume #1.1 region all orthoplanes xyz`) streams every shown plane, and moving an orthoplane streams it at
+its new position.
+
 For 3D time series, the plugin uses idle time after a frame is drawn to preload future timepoints at the same region,
 sampling step, channel, and resolution level. By default it fills an adaptive, memory-bounded buffer. To limit the
 buffer to a fixed number of future timepoints, or disable temporal read-ahead entirely:
