@@ -1371,11 +1371,14 @@ class ChimeraXVolumeTarget:
         if candidate is None:
             return None
         window, resource = candidate
+        if getattr(resource[2], "deleted", False):
+            # Retired (for example by a newer plan) after it was staged.
+            return None
         previous = self._front_resources.get(level)
         old = None if previous is None else previous[1]
         active = self._channel_active()
         resource[2].display = active
-        if old is not None and old is not resource:
+        if old is not None and old is not resource and not getattr(old[2], "deleted", False):
             old[2].display = False
         if self._bounds_resource is not None:
             self._delete_volume(self._bounds_resource[2])

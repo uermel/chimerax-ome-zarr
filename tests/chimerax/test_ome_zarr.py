@@ -1519,6 +1519,20 @@ def test_lodstone_blocks_stay_within_thin_chunks():
     assert level_block_shapes(cubes, (0, 1, 2), (64, 128, 128)) is None
 
 
+def test_lodstone_deleted_back_buffer_is_not_activated():
+    from types import SimpleNamespace
+
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    front = SimpleNamespace(display=True, deleted=False)
+    stale = SimpleNamespace(deleted=True)  # Setting display on it would raise.
+    target._front_resources = {0: ("front window", (None, None, front))}
+    target._back_resources = {0: ("stale window", (None, None, stale))}
+
+    assert target._activate_back(0) is None
+    assert front.display and target._front_resources[0][1][2] is front
+    assert 0 not in target._back_resources
+
+
 def test_lodstone_controller_skips_coverage_equivalent_plan_submissions():
     key0 = TileKey(0, (0, 0, 0), (-1, -1, -1))
     key1 = TileKey(0, (0, 0, 1), (-1, -1, -1))
