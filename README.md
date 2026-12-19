@@ -91,8 +91,12 @@ and retained when snapshots are replaced. Camera changes trigger bounded replann
 and shared in-flight reads preserve overlap across replans.
 Completed snapshots enter per-channel back buffers; all channels switch together before the previous immutable fronts
 are retired. Camera replanning uses a short trailing debounce and LOD hysteresis, while refinement skips intermediate
-pyramid levels to reach the camera-selected target sooner. Explicit `scales`, associated `labels`, and time series are
-not combined with this mode yet.
+pyramid levels to reach the camera-selected target sooner. Explicit `scales` and associated `labels` are not combined
+with this mode yet.
+
+Time series stream one timepoint at a time. Opening one shows ChimeraX's Map Series slider; moving or playing it
+streams the new timepoint, keeping the previous one on screen until the new data arrives. `omezarr time #1 index 20`
+or `step 1` does the same from the command line, and the open command's `time` option picks the first timepoint.
 
 Large 3D images, such as FIB-SEM stacks, can stream single planes instead of the whole volume:
 

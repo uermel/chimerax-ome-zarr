@@ -71,6 +71,10 @@ type = "fetch"
 category = "Volume Data"
 description = "Move streamed OME-Zarr slices to another plane"
 
+[chimerax.command."omezarr time"]
+category = "Volume Data"
+description = "Show another timepoint of streamed OME-Zarr images"
+
 [chimerax.package-data]
 "src/docs/user/" = ["*.html"]
 "src/docs/user/commands/" = ["*.html"]

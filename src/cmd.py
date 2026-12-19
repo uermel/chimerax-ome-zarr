@@ -35,8 +35,35 @@ omezarr_plane_desc = CmdDesc(
 )
 
 
+def omezarr_time(session, models=None, index=None, step=None):
+    """Show another timepoint of streamed OME-Zarr images, or report the current one."""
+    from .lodstone_adapter import LodstoneZarrModel
+
+    if index is not None and step is not None:
+        raise UserError("Give either index or step, not both.")
+    candidates = session.models.list() if models is None else models
+    series = [model for model in candidates if isinstance(model, LodstoneZarrModel) and model.time_count > 1]
+    if not series:
+        raise UserError("No streamed OME-Zarr time series are open.")
+    for model in series:
+        if index is not None:
+            model.set_time(index)
+        elif step is not None:
+            model.set_time(model.time_index + step)
+        session.logger.status(f"{model.name}: time {model.time_index} of 0-{model.time_count - 1}")
+
+
+omezarr_time_desc = CmdDesc(
+    optional=[("models", ModelsArg)],
+    keyword=[("index", NonNegativeIntArg), ("step", IntArg)],
+    synopsis="show another timepoint of streamed OME-Zarr images",
+)
+
+
 def register_command(command_name, logger):
     from chimerax.core.commands import register
 
     if command_name == "omezarr plane":
         register(command_name, omezarr_plane_desc, omezarr_plane, logger=logger)
+    elif command_name == "omezarr time":
+        register(command_name, omezarr_time_desc, omezarr_time, logger=logger)

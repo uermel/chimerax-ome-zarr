@@ -47,6 +47,9 @@ DEFAULT_MAX_FOCUS_DIMENSION = 512
 DEFAULT_MAX_SLICE_DIMENSION = 2048
 # ChimeraX image modes that need data off the streamed axis-aligned planes.
 UNSTREAMED_IMAGE_MODES = frozenset({"tilted slab", "box faces"})
+# An empty proxy's image levels until streamed data provides real ones: its
+# zeros fall below the first level and draw nothing.
+PROXY_PLACEHOLDER_LEVELS = ((1.0, 0.0), (2.0, 1.0))
 SLICE_BLOCK_EXTENT = 256
 BOUNDS_SAMPLES = 64
 SLICE_CONTRAST_PERCENTILES = (0.5, 99.5)
@@ -285,6 +288,9 @@ class ChimeraXVolumeTarget:
     _progress_time = 0.0
     _slice_facing = 1
     _closed = False
+    # Colour and lighting chosen on the proxy before real levels existed.
+    _pending_appearance = None
+    _time_axis: int | None = None
     _desired_counts: dict[int, int] = {}
 
     def __init__(
@@ -315,6 +321,8 @@ class ChimeraXVolumeTarget:
         self.name = name
         self.channel_index = channel_index
         self.time_index = time_index
+        axis_types = [axis.type for axis in metadata.multiscales.axes]
+        self._time_axis = axis_types.index("time") if "time" in axis_types else None
         self.gpu_budget = gpu_budget
         self.snapshot_budget = min(int(snapshot_budget), gpu_budget)
         self.upload_budget = min(int(upload_budget), gpu_budget)
@@ -1131,13 +1139,15 @@ class ChimeraXVolumeTarget:
             show_dialog=False,
         )
         volume.name = f"{self.name} L{level}"
+        # Streamed volumes follow the model's current time; show them by
+        # channel only, and leave the time out of their names.
         _apply_omero_display(
             volume,
             self.metadata.omero,
             self.channel_index,
-            self.time_index,
+            0,
             "channel" in [axis.type for axis in self.metadata.multiscales.axes],
-            "time" in [axis.type for axis in self.metadata.multiscales.axes],
+            False,
             self.name,
         )
         volume.display = False
@@ -1321,6 +1331,7 @@ class ChimeraXVolumeTarget:
         self.current_window = window
         self._front_resource = candidate
         self._front_resources[level] = candidate
+        self._hide_stale_times(resource[2])
         if level == self._context_level:
             self._refresh_proxy()
             self._masked_focus = None
@@ -1332,6 +1343,34 @@ class ChimeraXVolumeTarget:
             if publication is not None:
                 self._mask_context(publication)
         return old if old is not resource else None
+
+    def set_time(self, time_index: int) -> None:
+        """Follow the model to another timepoint; levels already shown stay until replaced."""
+        self.time_index = int(time_index)
+
+    def _publication_time(self, publication: PreparedPublication | None) -> int | None:
+        if publication is None or self._time_axis is None:
+            return None
+        return int(publication.region.start[self._time_axis])
+
+    def _is_current_time(self, publication: PreparedPublication | None) -> bool:
+        time = self._publication_time(publication)
+        return time is None or time == self.time_index
+
+    def _hide_stale_times(self, shown_volume) -> None:
+        """Once ``shown_volume`` shows the current time, hide levels of other times.
+
+        Until then, the previous timepoint stays on screen rather than nothing;
+        afterwards, older detail would mix timepoints.
+        """
+        if not self._is_current_time(self._publication_context.get(shown_volume)):
+            return
+        for _level, (_window, resource) in tuple(self._front_resources.items()):
+            volume = resource[2]
+            if volume is shown_volume or volume.deleted:
+                continue
+            if not self._is_current_time(self._publication_context.get(volume)):
+                volume.display = False
 
     def _is_front_window(self, window: ResidentWindow) -> bool:
         return window is self.current_window or any(
@@ -1355,7 +1394,9 @@ class ChimeraXVolumeTarget:
 
     def _active_focus_publication(self) -> PreparedPublication | None:
         candidates = [
-            (level, candidate) for level, candidate in self._front_resources.items() if level != self._context_level
+            (level, candidate)
+            for level, candidate in self._front_resources.items()
+            if level != self._context_level and self._is_current_time(self._publication_context.get(candidate[1][2]))
         ]
         if not candidates:
             return None
@@ -1382,6 +1423,9 @@ class ChimeraXVolumeTarget:
         _window, (base, grid, volume) = candidate
         context = self._publication_context.get(volume)
         if context is None:
+            return
+        if self._publication_time(context) != self._publication_time(focus):
+            # Masking with another timepoint's detail would cut holes in the wrong places.
             return
         mapped = _region_in_level(focus.region, focus.transform, context.transform)
         if self.slice_axis is not None:
@@ -1475,7 +1519,7 @@ class ChimeraXVolumeTarget:
         omero = self.metadata.omero
         if omero and self.channel_index < len(omero.channels):
             return omero.channels[self.channel_index].active
-        return self.time_index == 0
+        return True
 
     def _update_thresholds(
         self,
@@ -1506,6 +1550,8 @@ class ChimeraXVolumeTarget:
                 volume.set_parameters(image_levels=levels, image_colors=colors)
             finally:
                 self._synchronizing_display = guarded
+            if self._pending_appearance is not None:
+                self._apply_appearance(volume, self._pending_appearance)
             if final:
                 self._remember_display_state(volume)
             return
@@ -1554,14 +1600,51 @@ class ChimeraXVolumeTarget:
         state = self._capture_display_state(volume)
         if state is None:
             return
+        if volume is self.parent and state.image_levels == PROXY_PLACEHOLDER_LEVELS:
+            # The proxy has no real levels yet (for example a colour set right
+            # after opening): pass on its colour and lighting, not its levels.
+            self._pending_appearance = state
+            self._synchronizing_display = True
+            try:
+                for other in self._level_volumes():
+                    self._apply_appearance(other, state)
+            finally:
+                self._synchronizing_display = False
+            return
         self._display_state = state
         self._synchronizing_display = True
         try:
-            for _buffer, _grid, other in self.resources.values():
-                if other is not volume and not other.deleted:
+            for other in self._level_volumes():
+                if other is not volume:
                     self._apply_display_state(other, state)
         finally:
             self._synchronizing_display = False
+
+    def _level_volumes(self) -> list:
+        """Every live streamed volume: current, displayed and pending."""
+        volumes = {id(resource[2]): resource[2] for resource in self.resources.values()}
+        for table in (self._front_resources, self._back_resources):
+            volumes.update((id(candidate[1][2]), candidate[1][2]) for candidate in table.values())
+        return [volume for volume in volumes.values() if not volume.deleted]
+
+    @staticmethod
+    def _appearance_color(state: VolumeDisplayState) -> tuple[float, ...]:
+        return tuple(state.image_colors[-1]) if state.image_colors else tuple(state.default_rgba)
+
+    def _apply_appearance(self, volume, state: VolumeDisplayState) -> None:
+        """Apply ``state``'s colour and lighting, keeping ``volume``'s own levels."""
+        color = self._appearance_color(state)
+        guarded = self._synchronizing_display
+        self._synchronizing_display = True
+        try:
+            volume.set_parameters(
+                image_colors=[color] * len(volume.image_levels),
+                image_brightness_factor=state.image_brightness_factor,
+                transparency_depth=state.transparency_depth,
+                default_rgba=state.default_rgba,
+            )
+        finally:
+            self._synchronizing_display = guarded
 
     @staticmethod
     def _capture_display_state(volume) -> VolumeDisplayState | None:
@@ -1985,6 +2068,49 @@ class LodstoneVolumeController:
         self._planning_executor.shutdown(wait=False, cancel_futures=True)
 
 
+class StreamedTimeSeries:
+    """One channel of a streamed time series, as ChimeraX's Map Series slider sees it.
+
+    The slider and its player call ``show_time``; every timepoint is the same
+    proxy volume, and showing one streams it.
+    """
+
+    def __init__(self, model, proxy) -> None:
+        self.model = model
+        self.proxy = proxy
+        self.name = proxy.name
+        self.shown_times = {model.time_index}
+        self.last_shown_time = model.time_index
+
+    @property
+    def maps(self):
+        return [self.proxy] * self.model.time_count
+
+    def number_of_times(self) -> int:
+        return self.model.time_count
+
+    def grid_size(self):
+        return self.proxy.data.size
+
+    def is_volume_closed(self, _time) -> bool:
+        return self.proxy.deleted
+
+    def show_time(self, time, only=True) -> None:
+        self.model.set_time(time)
+
+    def unshow_time(self, time, cache_rendering=True) -> None:
+        return None
+
+    def time_shown(self, time) -> bool:
+        return time == self.model.time_index and self.proxy.shown()
+
+    def volume_model(self, _time):
+        return self.proxy
+
+    def copy_display_parameters(self, t1, t2, normalize_thresholds=False) -> None:
+        return None
+
+
 class LodstoneZarrModel(Model):
     """Camera-driven progressive OME-Zarr model backed by Lodstone."""
 
@@ -2022,10 +2148,6 @@ class LodstoneZarrModel(Model):
         finest_shape = self.source.pyramid.levels[0].shape
         time_count = finest_shape[time_axis] if time_axis is not None else 1
         channel_count = finest_shape[channel_axis] if channel_axis is not None else 1
-        if time_count > 1 and time_index is None:
-            raise OMEZarrFormatError(
-                "Lodstone streaming requires one timepoint; add for example 'time 0' to the open command.",
-            )
         selected_time = 0 if time_index is None else time_index
         if not 0 <= selected_time < time_count:
             raise OMEZarrFormatError(
@@ -2060,7 +2182,11 @@ class LodstoneZarrModel(Model):
         self._proxy_was_orthoplanes = {}
         self._gpu_budget = gpu_budget
         self._time_axis, self._channel_axis = time_axis, channel_axis
-        self._selected_time = selected_time
+        # Current timepoint; the Map Series slider and 'omezarr time' change it.
+        self.time_index = selected_time
+        self.time_count = time_count
+        self.time_series = []
+        self._time_slider = None
         self._channel_count = channel_count
         # Streamed slice planes, data axis -> finest-level index. One stream
         # per axis (each with a controller per channel); orthoplanes stream
@@ -2070,6 +2196,8 @@ class LodstoneZarrModel(Model):
         if session_has_gui(session):
             for channel_index in range(channel_count):
                 self._create_proxy(name, channel_index, selected_time)
+            if time_count > 1:
+                self.time_series = [StreamedTimeSeries(self, proxy) for proxy in self.proxies]
         if self.slice_axis is None:
             self.streams[None] = self._create_stream(None, None, stream_axes)
         else:
@@ -2113,7 +2241,7 @@ class LodstoneZarrModel(Model):
         for channel_index in range(self._channel_count):
             selection = [None] * len(self.ome_zarr_metadata.multiscales.axes)
             if self._time_axis is not None:
-                selection[self._time_axis] = self._selected_time
+                selection[self._time_axis] = self.time_index
             if self._channel_axis is not None:
                 selection[self._channel_axis] = channel_index
             if axis is not None:
@@ -2126,7 +2254,7 @@ class LodstoneZarrModel(Model):
                 displayed_axes,
                 name=self.name,
                 channel_index=channel_index,
-                time_index=self._selected_time,
+                time_index=self.time_index,
                 gpu_budget=self._gpu_budget,
                 slice_axis=axis,
                 slice_index=index,
@@ -2193,9 +2321,9 @@ class LodstoneZarrModel(Model):
             proxy,
             self.ome_zarr_metadata.omero,
             channel_index,
-            time_index,
+            0,
             "channel" in axes_types,
-            "time" in axes_types,
+            False,
             name,
         )
         if not proxy.image_levels:
@@ -2203,7 +2331,7 @@ class LodstoneZarrModel(Model):
             # zeros below the first level so it draws nothing; ChimeraX's
             # defaults from all-zero data draw an opaque box. Set before any
             # stream listens to the proxy, so it is not taken as a user choice.
-            proxy.set_parameters(image_levels=[(1.0, 0.0), (2.0, 1.0)])
+            proxy.set_parameters(image_levels=list(PROXY_PLACEHOLDER_LEVELS))
         ijk_min, ijk_max = [0, 0, 0], [size - 1 for size in size_xyz]
         sample_step = max(1, -(-max(size_xyz[:2]) // PROXY_PLANE_SAMPLES))
         ijk_step = [sample_step, sample_step, sample_step]
@@ -2314,6 +2442,34 @@ class LodstoneZarrModel(Model):
         self.set_planes(planes)
         self._sync_proxies()
 
+    def set_time(self, time_index: int) -> None:
+        """Stream another timepoint; what is shown stays until the new data arrives."""
+        if self._time_axis is None:
+            raise ValueError(f"{self.name} has no time axis.")
+        time_index = min(max(int(time_index), 0), self.time_count - 1)
+        if time_index == self.time_index:
+            return
+        self.time_index = time_index
+        for controller in self.controllers:
+            controller.target.set_time(time_index)
+            selection = list(controller.index)
+            selection[self._time_axis] = time_index
+            controller.set_index(selection)
+        for series in self.time_series:
+            series.last_shown_time = time_index
+            series.shown_times = {time_index}
+        self.report_stream_status()
+        self.session.main_view.redraw_needed = True
+
+    def added_to_session(self, session) -> None:
+        super().added_to_session(session)
+        if self.time_series and session_has_gui(session):
+            from chimerax.map_series.slider import MapSeriesSlider
+
+            # ChimeraX's own Map Series slider (play, step, record) drives the time.
+            self._time_slider = MapSeriesSlider(session, series=self.time_series)
+            self._time_slider.show()
+
     def set_planes(self, planes: dict[int, int]) -> None:
         """Stream exactly ``planes`` (data axis -> finest index), reusing streams on unchanged axes."""
         if self.slice_axis is None or not planes:
@@ -2416,12 +2572,15 @@ class LodstoneZarrModel(Model):
     @property
     def status_title(self) -> str:
         """Model name, plus the plane position for a slice."""
+        title = self.name
+        if getattr(self, "time_count", 1) > 1:
+            title = f"{title} t={self.time_index}"
         if self.slice_axis is None:
-            return self.name
+            return title
         axes = self.ome_zarr_metadata.multiscales.axes
         planes = getattr(self, "planes", None) or {self.slice_axis: self.slice_index}
         positions = " ".join(f"{axes[axis].name}={index}" for axis, index in sorted(planes.items()))
-        return f"{self.name} {positions}"
+        return f"{title} {positions}"
 
     def stream_status_message(self) -> str:
         """One status line covering every channel's stream."""
@@ -2522,6 +2681,11 @@ class LodstoneZarrModel(Model):
         self.session.main_view.redraw_needed = True
 
     def delete(self) -> None:
+        slider = getattr(self, "_time_slider", None)
+        if slider is not None:
+            self._time_slider = None
+            with contextlib.suppress(Exception):
+                slider.delete()
         for controller in self.controllers:
             controller.close()
             controller.target._closed = True

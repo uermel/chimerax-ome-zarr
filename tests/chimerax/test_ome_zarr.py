@@ -1257,30 +1257,92 @@ def test_lodstone_context_phase_keeps_previous_focus_until_detail_is_ready():
     assert events == [("activate", 2)]
 
 
-def test_lodstone_streaming_requires_one_selected_timepoint():
+def test_lodstone_streaming_steps_through_timepoints():
     from chimerax.core.session import Session
 
     group, _data = _make_image(
         3,
         ["time", "space", "space", "space"],
-        (2, 4, 6, 8),
+        (3, 4, 6, 8),
     )
     session = Session("OME-Zarr Lodstone time-series test", offscreen_rendering=True)
 
-    with pytest.raises(OMEZarrFormatError, match="requires one timepoint"):
-        LodstoneZarrModel("time series", session, group)
+    # A time series opens at its first timepoint and streams any other.
+    model = LodstoneZarrModel("time series", session, group)
+    try:
+        assert model.time_count == 3 and model.time_index == 0
+        assert {tuple(controller.index) for controller in model.controllers} == {(0, None, None, None)}
+
+        model.set_time(2)
+        assert {controller.target.time_index for controller in model.controllers} == {2}
+        assert {tuple(controller.index) for controller in model.controllers} == {(2, None, None, None)}
+        assert model.status_title == "time series t=2"
+        model.set_time(9)
+        assert model.time_index == 2
+    finally:
+        model.delete()
 
     model = LodstoneZarrModel("time series", session, group, time_index=1)
     try:
         assert {controller.target.time_index for controller in model.controllers} == {1}
-        assert {tuple(controller.index) for controller in model.controllers} == {
-            (1, None, None, None),
-        }
     finally:
         model.delete()
 
-    with pytest.raises(OMEZarrFormatError, match="available range 0-1"):
-        LodstoneZarrModel("time series", session, group, time_index=2)
+    with pytest.raises(OMEZarrFormatError, match="available range 0-2"):
+        LodstoneZarrModel("time series", session, group, time_index=3)
+
+
+def test_lodstone_streamed_time_series_drives_the_model_like_a_map_series():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import StreamedTimeSeries
+
+    calls = []
+    model = SimpleNamespace(time_index=0, time_count=4, set_time=calls.append)
+    proxy = SimpleNamespace(name="cell - GFP", deleted=False, shown=lambda: True, data=SimpleNamespace(size=(8, 6, 4)))
+    series = StreamedTimeSeries(model, proxy)
+
+    assert series.number_of_times() == 4 and len(series.maps) == 4
+    assert series.grid_size() == (8, 6, 4)
+    series.show_time(3)
+    assert calls == [3]
+    assert series.time_shown(0) and not series.time_shown(3)
+
+
+def test_lodstone_new_timepoint_hides_detail_of_the_previous_one():
+    from src.lodstone_adapter import PreparedPublication
+
+    def publication(level, time):
+        array = np.ones((1, 2, 2), np.uint8)
+        return PreparedPublication(
+            1,
+            0,
+            level,
+            Region((time, 0, 0, 0), (time + 1, 1, 2, 2)),
+            array,
+            np.eye(5),
+            None,
+            4,
+            None,
+            "test",
+        )
+
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target._time_axis = 0
+    target.time_index = 0
+    volume = type("Volume", (), {"display": True, "deleted": False})
+    context, focus = volume(), volume()
+    target._front_resources = {2: (None, (None, None, context)), 0: (None, (None, None, focus))}
+    target._publication_context = {context: publication(2, 0), focus: publication(0, 0)}
+
+    target.set_time(1)
+    # Nothing of time 1 is shown yet: keep time 0 rather than nothing.
+    target._hide_stale_times(context)
+    assert context.display and focus.display
+
+    target._publication_context[context] = publication(2, 1)
+    target._hide_stale_times(context)
+    assert context.display and not focus.display
 
 
 def test_lodstone_controller_skips_coverage_equivalent_plan_submissions():
