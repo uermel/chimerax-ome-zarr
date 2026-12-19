@@ -1217,6 +1217,13 @@ class ChimeraXVolumeTarget:
             False,
             self.name,
         )
+        palette = palette_channel_rgba(
+            self.metadata.omero,
+            getattr(self.owner, "_channel_count", 1),
+            self.channel_index,
+        )
+        if palette is not None:
+            volume.set_parameters(default_rgba=palette)
         volume.display = False
         if self.slice_axis is not None:
             volume._lodstone_depth = self._slice_depth()
@@ -1607,18 +1614,31 @@ class ChimeraXVolumeTarget:
                 self._remember_display_state(volume)
             return
         omero = self.metadata.omero
+        display_window = None
         if omero and self.channel_index < len(omero.channels):
             display_window = omero.channels[self.channel_index].window
-            if display_window is not None and display_window.end > display_window.start:
-                volume.set_parameters(
-                    image_levels=[
-                        (display_window.start, 0.0),
-                        (display_window.end, 1.0),
-                    ],
-                )
+        if usable_display_window(display_window, window.data.dtype, value_range):
+            volume.set_parameters(
+                image_levels=[
+                    (display_window.start, 0.0),
+                    (display_window.end, 1.0),
+                ],
+            )
         elif value_range is not None and value_range[1] > value_range[0]:
             if self.slice_axis is None:
                 volume.set_parameters(image_levels=[(value_range[0], 0.0), (value_range[1], 1.0)])
+            elif getattr(self.owner, "_channel_count", 1) > 1:
+                # Channels on one plane are blended by ChimeraX, which draws
+                # nothing for opaque colormaps: ramp each channel's colour up
+                # from transparent instead, the usual fluorescence composite.
+                from chimerax.map.volume import saturate_rgba
+
+                low, high = value_range
+                color = saturate_rgba(volume.default_rgba)
+                volume.set_parameters(image_levels=[(low, 0.0), (high, 1.0)], image_colors=[color, color])
+                if self._pending_appearance is not None:
+                    # A colour chosen before data arrived, as with 'volume color'.
+                    self._apply_appearance(volume, self._pending_appearance)
             else:
                 # Constant full brightness with a black-to-white ramp keeps the
                 # plane opaque, like a conventional electron micrograph. Zero
@@ -1793,6 +1813,47 @@ class ChimeraXVolumeTarget:
                 other.set_parameters(projection_mode=mode)
             finally:
                 self._synchronizing_display = guarded
+
+
+# Channel colours when OMERO metadata does not tell channels apart.
+CHANNEL_PALETTE = (
+    (0.0, 1.0, 0.0, 1.0),
+    (1.0, 0.0, 1.0, 1.0),
+    (0.0, 1.0, 1.0, 1.0),
+    (1.0, 1.0, 0.0, 1.0),
+    (1.0, 0.0, 0.0, 1.0),
+    (0.0, 0.0, 1.0, 1.0),
+)
+
+
+def palette_channel_rgba(omero, channel_count: int, channel_index: int) -> tuple[float, ...] | None:
+    """A distinct default colour for a channel, or None to keep its OMERO colour.
+
+    Writers often give every channel the same colour (white, say), which
+    blends several channels into one grey image; such channels, and those
+    without OMERO colours, take colours from ``CHANNEL_PALETTE``.
+    """
+    if channel_count < 2:
+        return None
+    channels = getattr(omero, "channels", None) or ()
+    colors = {str(getattr(channel, "color", "") or "").lower().lstrip("#") for channel in channels[:channel_count]}
+    if len(channels) >= channel_count and len(colors) == channel_count:
+        return None
+    return CHANNEL_PALETTE[channel_index % len(CHANNEL_PALETTE)]
+
+
+def usable_display_window(display_window, dtype, value_range=None) -> bool:
+    """Whether an OMERO channel window can set a streamed image's levels.
+
+    Writers often store a placeholder window (0 to 1 for 16-bit data, say);
+    used as levels it turns every sample white. Windows that miss the loaded
+    values, or a 0-1 window for integer data, are ignored.
+    """
+    if display_window is None or not display_window.end > display_window.start:
+        return False
+    if np.issubdtype(np.dtype(dtype), np.integer) and display_window.end <= 1:
+        return False
+    return value_range is None or (display_window.end > value_range[0] and display_window.start < value_range[1])
 
 
 def _initial_image_levels(array: np.ndarray):
@@ -2829,6 +2890,9 @@ class LodstoneZarrModel(Model):
             False,
             name,
         )
+        palette = palette_channel_rgba(self.ome_zarr_metadata.omero, self._channel_count, channel_index)
+        if palette is not None:
+            proxy.set_parameters(default_rgba=palette)
         if not proxy.image_levels:
             # Until streamed data sets real levels, keep the empty proxy's
             # zeros below the first level so it draws nothing; ChimeraX's

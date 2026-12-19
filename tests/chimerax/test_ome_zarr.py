@@ -2638,3 +2638,73 @@ def test_fsspec_entry_point_opens_both_zarr_formats(zarr_format):
     assert message == f"Opened {path}."
     assert list(models[0].child_models())[0].data.size == (8, 6, 4)
     session.models.close(models)
+
+
+def test_lodstone_ignores_placeholder_omero_windows():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import usable_display_window
+
+    def window(start, end):
+        return SimpleNamespace(start=start, end=end)
+
+    # A 0-1 placeholder on 16-bit data would draw every sample white.
+    assert not usable_display_window(window(0.0, 1.0), np.uint16)
+    assert usable_display_window(window(0.0, 1.0), np.float32)
+    assert usable_display_window(window(100, 900), np.uint16, (70, 2020))
+    assert not usable_display_window(window(5000, 9000), np.uint16, (70, 2020))
+    assert not usable_display_window(window(10, 10), np.uint16)
+    assert not usable_display_window(None, np.uint16)
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_lodstone_slice_levels_blend_only_for_several_channels(channels):
+    from types import SimpleNamespace
+
+    class Volume:
+        default_rgba = (0.0, 1.0, 0.0, 1.0)
+
+        def set_parameters(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class Window:
+        data = np.zeros((1, 4, 4), dtype=np.uint16)
+
+    volume, window = Volume(), Window()
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target.resources = {window: (None, None, volume)}
+    target._display_state = None
+    target.slice_axis = 2
+    target.channel_index = 0
+    target.owner = SimpleNamespace(_channel_count=channels)
+    placeholder = SimpleNamespace(start=0.0, end=1.0)  # Ignored for 16-bit data.
+    target.metadata = SimpleNamespace(omero=SimpleNamespace(channels=[SimpleNamespace(window=placeholder)] * channels))
+    target._remember_display_state = lambda volume: None
+    target._pending_appearance = None
+
+    target._update_thresholds(window, (88.0, 616.0))
+
+    if channels == 1:
+        # Opaque black to white, like an electron micrograph.
+        assert volume.image_levels[-2:] == [(88.0, 1.0), (616.0, 1.0)]
+        assert volume.image_colors[-1] == (1.0, 1.0, 1.0, 1.0)
+    else:
+        # ChimeraX blends channels on one plane only from a transparent ramp.
+        assert volume.image_levels == [(88.0, 0.0), (616.0, 1.0)]
+        assert all(color[:3] == (0.0, 1.0, 0.0) for color in volume.image_colors)
+
+
+def test_lodstone_channels_with_one_omero_colour_take_palette_colours():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import CHANNEL_PALETTE, palette_channel_rgba
+
+    def omero(*colors):
+        return SimpleNamespace(channels=[SimpleNamespace(color=color) for color in colors])
+
+    # Both channels white, as some writers store them: they would blend to grey.
+    assert palette_channel_rgba(omero("ffffff", "ffffff"), 2, 1) == CHANNEL_PALETTE[1]
+    assert palette_channel_rgba(None, 3, 2) == CHANNEL_PALETTE[2]
+    # Distinct OMERO colours, or a single channel, stay as they are.
+    assert palette_channel_rgba(omero("00ff00", "ff00ff"), 2, 0) is None
+    assert palette_channel_rgba(omero("ffffff"), 1, 0) is None
