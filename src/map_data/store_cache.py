@@ -35,6 +35,9 @@ class EncodedStoreCache:
         self._entries = OrderedDict()
         self._used = 0
         self._lock = RLock()
+        # Reads in progress, so concurrent requests for one chunk share a
+        # download (several display blocks often fall in one large chunk).
+        self._pending = {}
 
     @property
     def used(self) -> int:
@@ -123,9 +126,31 @@ class CachedStore(zarr.storage.WrapperStore):
         if found:
             return None if value is None else prototype.buffer.from_bytes(value)
 
-        value = await self._store.get(key, prototype, byte_range)
-        self.cache.store(cache_key, None if value is None else value.to_bytes())
-        return value
+        loop = asyncio.get_running_loop()
+        pending_key = (cache_key, id(loop))
+        with self.cache._lock:
+            pending = self.cache._pending.get(pending_key)
+            if pending is None:
+                future = loop.create_future()
+                self.cache._pending[pending_key] = future
+        if pending is not None:
+            shared = await asyncio.shield(pending)
+            if shared is not _MISSING:
+                return None if shared is None else prototype.buffer.from_bytes(shared)
+            # The shared read failed or was cancelled: read independently.
+            return await self._store.get(key, prototype, byte_range)
+
+        result = _MISSING
+        try:
+            value = await self._store.get(key, prototype, byte_range)
+            result = None if value is None else value.to_bytes()
+            self.cache.store(cache_key, result)
+            return value
+        finally:
+            with self.cache._lock:
+                self.cache._pending.pop(pending_key, None)
+            if not future.done():
+                future.set_result(result)
 
     async def get_partial_values(
         self,
