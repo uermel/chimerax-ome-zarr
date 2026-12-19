@@ -793,15 +793,75 @@ class ChimeraXVolumeTarget:
         stayed at the old one, so depending on the direction of travel the
         overview covered the detail or the detail froze over the overview.
         """
-        for window, (_array, _grid, volume) in tuple(self.resources.items()):
-            if volume.deleted:
+        resliced_context = False
+        seen = set()
+        # Front (displayed) volumes and newer back buffers are separate
+        # volumes; both must follow the plane.
+        entries = [*self._front_resources.values(), *self.resources.items()]
+        for window, resource in entries:
+            volume = resource[2]
+            if id(volume) in seen or volume.deleted:
                 continue
+            seen.add(id(volume))
             self._place_slice_volume(volume, window.level)
             publication = self._publication_context.get(volume)
-            if publication is None or window.level == self._context_level:
+            if publication is None:
                 continue
-            if publication.region.start[self.slice_axis] != self._slice_plane(window.level):
+            if publication.region.start[self.slice_axis] == self._slice_plane(window.level):
+                continue
+            if self._reslice_resident(window, volume):
+                resliced_context = resliced_context or window.level == self._context_level
+                continue
+            if window.level != self._context_level:
                 volume.display = False
+        if resliced_context:
+            self._masked_focus = None
+            focus = self._active_focus_publication()
+            if focus is not None and focus.region.start[self.slice_axis] == self._slice_plane(focus.level):
+                self._mask_context(focus)
+            self._refresh_proxy()
+        self.redraw()
+
+    def _reslice_resident(self, window: ResidentWindow, volume) -> bool:
+        """Show the new slice plane from data already resident for ``window``.
+
+        Resident windows (notably the coarse context, which spans whole native
+        chunks) often hold many planes, so the image can follow the slice at
+        once instead of sliding the old plane along until the next publication.
+        Returns ``False`` when the plane is outside the window or the in-plane
+        extent would change.
+        """
+        grid = volume.data
+        previous = self._publication_context.get(volume)
+        plane = self._slice_plane(window.level)
+        with self.resident.lock:
+            if not window.region.start[self.slice_axis] <= plane < window.region.stop[self.slice_axis]:
+                return False
+            array, region = self._bounded_snapshot(window)
+        in_plane = [axis for axis in self.displayed_axes if axis != self.slice_axis]
+        if previous is None or any(
+            region.start[axis] != previous.region.start[axis] or region.stop[axis] != previous.region.stop[axis]
+            for axis in in_plane
+        ):
+            return False
+        buffer = np.expand_dims(array, axis=0) if len(self.displayed_axes) == 2 else array
+        grid.array = buffer
+        values_changed = getattr(grid, "values_changed", None)
+        if values_changed is not None:
+            values_changed()
+        resource = (buffer, grid, volume)
+        if window in self.resources and self.resources[window][2] is volume:
+            self.resources[window] = resource
+        for table in (self._front_resources, self._back_resources):
+            for level, candidate in tuple(table.items()):
+                if candidate[1][2] is volume:
+                    table[level] = (candidate[0], resource)
+        if self._front_resource is not None and self._front_resource[1][2] is volume:
+            self._front_resource = (self._front_resource[0], resource)
+        self._publication_context[volume] = replace(previous, array=array, region=region, bytes=array.nbytes)
+        if self._is_front_volume(volume):
+            volume.display = self._channel_active()
+        return True
 
     def set_slice_facing(self, facing: int) -> None:
         """Record which side of the slice the camera is on (+1 or -1) and reorder."""

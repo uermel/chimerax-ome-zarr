@@ -794,6 +794,87 @@ def test_lodstone_slice_snapshot_keeps_only_the_selected_plane():
     assert bounded_region == Region((4, 0, 0), (5, 8, 8))
 
 
+def test_lodstone_slice_plane_change_reslices_resident_context_at_once():
+    # The coarse context window holds many planes. Moving the slice must show
+    # the new plane from it right away instead of sliding the old image along.
+    import threading
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import PreparedPublication
+
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target.source = SimpleNamespace(pyramid=_slice_pyramid())
+    target.resident = SimpleNamespace(lock=threading.Lock())
+    target.displayed_axes = (0, 1, 2)
+    target.slice_axis = 0
+    target.slice_index = 9
+    target.max_focus_dimension = 64
+    target.snapshot_budget = target.upload_budget = 1024**2
+    target._context_level = 1
+    target._masked_focus = None
+    target._front_resource = None
+    target._channel_active = lambda: True
+    target._place_slice_volume = lambda volume, level: None
+    target._refresh_proxy = lambda: None
+    target.redraw = lambda: None
+    target.parent = None
+
+    region = Region((0, 0, 0), (8, 8, 8))
+    planes = np.broadcast_to(np.arange(8, dtype=np.uint8)[:, None, None], region.shape).copy()
+    context_window = ResidentWindow(1, region, planes, np.eye(4))
+    focus_window = ResidentWindow(0, Region((9, 0, 0), (10, 16, 16)), np.full((1, 16, 16), 3, np.uint8), np.eye(4))
+
+    def resource(window):
+        array, snapshot_region = target._bounded_snapshot(window)
+        grid = SimpleNamespace(array=array, values_changed=lambda: None)
+        volume = type("Volume", (), {"deleted": False, "display": True, "data": grid})()
+        publication = PreparedPublication(
+            request_epoch=1,
+            channel=0,
+            level=window.level,
+            region=snapshot_region,
+            array=array,
+            transform=window.transform,
+            coverage=None,
+            bytes=array.nbytes,
+            value_range=None,
+            reason="test",
+        )
+        return (array, grid, volume), publication
+
+    context_resource, context_publication = resource(context_window)
+    back_resource, back_publication = resource(context_window)
+    back_resource[2].display = False
+    focus_resource, focus_publication = resource(focus_window)
+    # The window's newest volume is a back buffer not shown yet; the front
+    # volume on screen is a different one and must follow the plane too.
+    target.resources = {context_window: back_resource, focus_window: focus_resource}
+    target._front_resources = {1: (context_window, context_resource), 0: (focus_window, focus_resource)}
+    target._back_resources = {1: (context_window, back_resource)}
+    target._publication_context = {
+        context_resource[2]: context_publication,
+        back_resource[2]: back_publication,
+        focus_resource[2]: focus_publication,
+    }
+    target.current_window = focus_window
+    assert np.all(context_resource[1].array == 4)
+
+    # Finest plane 13 maps to level-1 plane (13 - 0.5) / 2 = 6.25 -> 6.
+    target.slice_index = 13
+    target.plane_changed()
+
+    base, grid, volume = target._front_resources[1][1]
+    assert volume is context_resource[2]
+    assert np.all(grid.array == 6) and base is grid.array
+    assert volume.display
+    assert target._publication_context[volume].region == Region((6, 0, 0), (7, 8, 8))
+    back_base, back_grid, back_volume = target.resources[context_window]
+    assert back_volume is back_resource[2] and target._back_resources[1][1][0] is back_base
+    assert np.all(back_grid.array == 6) and not back_volume.display
+    # The one-plane focus window cannot follow; it hides until restreamed.
+    assert not focus_resource[2].display
+
+
 def test_lodstone_slice_view_is_planned_at_the_plane_depth():
     from types import SimpleNamespace
 
