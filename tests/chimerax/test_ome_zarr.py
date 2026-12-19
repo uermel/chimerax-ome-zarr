@@ -1627,6 +1627,13 @@ def test_lodstone_blocks_stay_within_thin_chunks():
     cubes = pyramid(((512, 512, 512), (64, 64, 64)))
     assert level_block_shapes(cubes, (0, 1, 2), (64, 128, 128)) is None
 
+    # A slice target displays the slice axis too, but its blocks are 2-D.
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target.displayed_axes, target.slice_axis = (2, 3, 4), 2
+    wide = pyramid(((10, 2, 150, 4096, 16384), (1, 1, 4, 32, 16384)))
+    assert target._level_block_shapes(wide, (256, 256)) == ((128, 512),)
+    assert target._level_block_shapes(planes, (256, 256)) is None
+
 
 def test_lodstone_deleted_back_buffer_is_not_activated():
     from types import SimpleNamespace

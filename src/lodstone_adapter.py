@@ -452,7 +452,9 @@ class ChimeraXVolumeTarget:
         key = (id(pyramid), block_shape)
         cached = getattr(self, "_level_block_shapes_cache", None)
         if cached is None or cached[0] != key:
-            shapes = level_block_shapes(pyramid, self.displayed_axes, block_shape)
+            # A slice's blocks span its in-plane axes only.
+            axes = tuple(axis for axis in self.displayed_axes if axis != self.slice_axis)
+            shapes = level_block_shapes(pyramid, axes, block_shape)
             cached = (key, shapes)
             self._level_block_shapes_cache = cached
         return cached[1]
