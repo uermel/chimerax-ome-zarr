@@ -50,6 +50,13 @@ UNSTREAMED_IMAGE_MODES = frozenset({"tilted slab", "box faces"})
 # An empty proxy's image levels until streamed data provides real ones: its
 # zeros fall below the first level and draw nothing.
 PROXY_PLACEHOLDER_LEVELS = ((1.0, 0.0), (2.0, 1.0))
+# Time-series playback: stream only the coarsest level so each timepoint loads
+# quickly (detail follows once playback stops), wait (at most this long) for a
+# timepoint to load before showing the next, and fetch the following
+# timepoints' chunks ahead into the store cache.
+PLAYBACK_LOD_BIAS = 1e9
+PLAYBACK_MAX_WAIT_S = 4.0
+READAHEAD_TIMEPOINTS = 4
 SLICE_BLOCK_EXTENT = 256
 BOUNDS_SAMPLES = 64
 SLICE_CONTRAST_PERCENTILES = (0.5, 99.5)
@@ -2258,6 +2265,12 @@ class LodstoneVolumeController:
         point = np.array([0.0 if value is None else float(value) for value in self.index] + [1.0])
         return float((np.asarray(finest.voxel_to_world, dtype=np.float64) @ point)[data_axis])
 
+    def request_replan(self) -> None:
+        """Plan again on the next frame, for example after changing the planner's LOD bias."""
+        self._signature = None
+        self._active_coverage = None
+        self._index_changed = True
+
     def set_index(self, index) -> None:
         """Select other hidden-axis positions, such as a new slice plane."""
         index = tuple(index)
@@ -2279,6 +2292,28 @@ class LodstoneVolumeController:
         self._disconnect_status()
         self.stream.close()
         self._planning_executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _streamed_series_slider(slider_class, model):
+    """ChimeraX's Map Series slider, waiting for each streamed timepoint during playback."""
+
+    class StreamedSeriesSlider(slider_class):
+        def play(self):
+            model.set_playing(True)
+            super().play()
+
+        def stop(self):
+            super().stop()
+            model.set_playing(False)
+
+        def next_value_cb(self, *args):
+            if model.time_loading():
+                # Keep frames coming so this check runs again.
+                self.session.main_view.redraw_needed = True
+                return
+            super().next_value_cb(*args)
+
+    return StreamedSeriesSlider(model.session, series=model.time_series)
 
 
 class StreamedTimeSeries:
@@ -2400,6 +2435,11 @@ class LodstoneZarrModel(Model):
         self.time_count = time_count
         self.time_series = []
         self._time_slider = None
+        self._playing = False
+        self._time_changed_at = 0.0
+        self._readahead = None
+        self._paused_lod_bias: dict[int, float] = {}
+        self._read_ahead_keys = set()
         self._channel_count = channel_count
         # Streamed slice planes, data axis -> finest-level index. One stream
         # per axis (each with a controller per channel); orthoplanes stream
@@ -2668,11 +2708,16 @@ class LodstoneZarrModel(Model):
         if time_index == self.time_index:
             return
         self.time_index = time_index
+        self._time_changed_at = perf_counter()
         for controller in self.controllers:
             controller.target.set_time(time_index)
             selection = list(controller.index)
             selection[self._time_axis] = time_index
             controller.set_index(selection)
+            # Loading until this timepoint's plan says otherwise.
+            controller.phase = "planning"
+        if self._playing:
+            self._read_ahead()
         for series in self.time_series:
             series.last_shown_time = time_index
             series.shown_times = {time_index}
@@ -2685,8 +2730,77 @@ class LodstoneZarrModel(Model):
             from chimerax.map_series.slider import MapSeriesSlider
 
             # ChimeraX's own Map Series slider (play, step, record) drives the time.
-            self._time_slider = MapSeriesSlider(session, series=self.time_series)
+            self._time_slider = _streamed_series_slider(MapSeriesSlider, self)
             self._time_slider.show()
+
+    def time_loading(self) -> bool:
+        """Whether the current timepoint is still loading (and not for too long).
+
+        Playback waits for this so each timepoint is seen before the next.
+        """
+        if perf_counter() - self._time_changed_at > PLAYBACK_MAX_WAIT_S:
+            return False
+        for controller in self.controllers:
+            if self._time_axis is not None and controller.index[self._time_axis] != self.time_index:
+                return True
+            if controller.phase in {"starting", "planning", "loading"}:
+                return True
+        return False
+
+    def set_playing(self, playing: bool) -> None:
+        """Trade detail for speed while a time series plays; refine once it stops."""
+        playing = bool(playing)
+        if playing == self._playing:
+            return
+        self._playing = playing
+        for controller in self.controllers:
+            planner = controller.stream.planner
+            if playing:
+                self._paused_lod_bias[id(controller)] = planner.lod_bias
+                planner.lod_bias = PLAYBACK_LOD_BIAS
+            else:
+                planner.lod_bias = self._paused_lod_bias.pop(id(controller), 1.0)
+            controller.request_replan()
+        if playing:
+            self._read_ahead()
+        else:
+            self._read_ahead_keys.clear()
+        self.session.main_view.redraw_needed = True
+
+    def _read_ahead(self) -> None:
+        """Fetch the next timepoints' chunks, at the levels and region shown, into the store cache."""
+        if self._time_axis is None:
+            return
+        if self._readahead is None:
+            self._readahead = ThreadPoolExecutor(max_workers=2, thread_name_prefix="omezarr-readahead")
+        datasets = self.ome_zarr_metadata.multiscales.datasets
+        upcoming = range(self.time_index + 1, min(self.time_count, self.time_index + 1 + READAHEAD_TIMEPOINTS))
+        for time_index in upcoming:
+            for controller in self.controllers:
+                target = controller.target
+                levels = {target._context_level, controller.planned_level}
+                for level in sorted(level for level in levels if level is not None):
+                    window = target._publication_window(level)
+                    if window is None:
+                        continue
+                    start, stop = list(window.region.start), list(window.region.stop)
+                    start[self._time_axis], stop[self._time_axis] = time_index, time_index + 1
+                    key = (level, tuple(start), tuple(stop))
+                    if key in self._read_ahead_keys:
+                        continue
+                    if len(self._read_ahead_keys) > 4096:
+                        self._read_ahead_keys.clear()
+                    self._read_ahead_keys.add(key)
+                    path = datasets[level].path
+                    selection = tuple(slice(low, high) for low, high in zip(start, stop, strict=True))
+                    self._readahead.submit(self._read_ahead_region, path, selection, time_index)
+
+    def _read_ahead_region(self, path: str, selection, time_index: int) -> None:
+        if self.deleted or not self._playing or time_index <= self.time_index:
+            return  # Already shown or no longer playing.
+        with contextlib.suppress(Exception):
+            # Reading through the cached store keeps the encoded chunks for the stream.
+            self.group[path][selection]
 
     def set_planes(self, planes: dict[int, int]) -> None:
         """Stream exactly ``planes`` (data axis -> finest index), reusing streams on unchanged axes."""
@@ -2899,6 +3013,10 @@ class LodstoneZarrModel(Model):
         self.session.main_view.redraw_needed = True
 
     def delete(self) -> None:
+        readahead = getattr(self, "_readahead", None)
+        if readahead is not None:
+            self._readahead = None
+            readahead.shutdown(wait=False, cancel_futures=True)
         slider = getattr(self, "_time_slider", None)
         if slider is not None:
             self._time_slider = None

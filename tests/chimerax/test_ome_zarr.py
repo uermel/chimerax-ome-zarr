@@ -1443,6 +1443,48 @@ def test_lodstone_context_hiding_with_rotated_levels_keeps_a_rim():
     assert hidden[0, 1:-1, 1:-1].all()
 
 
+def test_lodstone_playback_streams_coarsest_level_and_waits_for_each_timepoint():
+    from time import perf_counter
+    from types import SimpleNamespace
+
+    import src.lodstone_adapter as adapter
+
+    class Controller:
+        def __init__(self):
+            self.stream = SimpleNamespace(planner=SimpleNamespace(lod_bias=1.5))
+            self.index = (0, -1, -1, -1)
+            self.phase = "idle"
+            self.replans = 0
+
+        def request_replan(self):
+            self.replans += 1
+
+    model = LodstoneZarrModel.__new__(LodstoneZarrModel)
+    controller = Controller()
+    model.controllers = [controller]
+    model.session = SimpleNamespace(main_view=SimpleNamespace(redraw_needed=False))
+    model._playing = False
+    model._paused_lod_bias = {}
+    model._read_ahead_keys = set()
+    model._read_ahead = lambda: None
+    model._time_axis = 0
+    model.time_index = 0
+    model._time_changed_at = perf_counter()
+
+    model.set_playing(True)
+    assert controller.stream.planner.lod_bias == adapter.PLAYBACK_LOD_BIAS
+    model.set_playing(False)
+    # The user's level of detail comes back, and the view refines.
+    assert controller.stream.planner.lod_bias == 1.5
+    assert controller.replans == 2
+
+    assert not model.time_loading()
+    model.time_index = 1  # The controller still streams timepoint 0.
+    assert model.time_loading()
+    model._time_changed_at -= adapter.PLAYBACK_MAX_WAIT_S + 1
+    assert not model.time_loading()  # Do not stall playback on a slow timepoint.
+
+
 def test_lodstone_controller_skips_coverage_equivalent_plan_submissions():
     key0 = TileKey(0, (0, 0, 0), (-1, -1, -1))
     key1 = TileKey(0, (0, 0, 1), (-1, -1, -1))
