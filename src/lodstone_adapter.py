@@ -2032,7 +2032,25 @@ class LodstoneZarrModel(Model):
             MapChannels(self.proxies)
         for proxy in self.proxies:
             proxy.add_volume_change_callback(self._proxy_changed)
+        self._build_proxy_images()
         self.report_stream_status()
+
+    def _build_proxy_images(self) -> None:
+        """Create the proxies' image drawings now, before the model joins the session.
+
+        Adding a model fires a graphics update; with two or more pending image
+        volumes, ChimeraX's volume update manager re-enters itself while
+        adding the first one's image model and raises KeyError for the next.
+        The non-streaming opener avoids this the same way.
+        """
+        for proxy in self.proxies:
+            if proxy.display:
+                proxy.update_drawings()
+        manager = getattr(self.session, "_volume_update_manager", None)
+        if manager is not None:
+            for proxy in self.proxies:
+                manager._volumes_to_update.discard(proxy)
+                manager._displayed_volumes_to_update.discard(proxy)
 
     def _create_stream(self, axis, index, stream_axes=None, display_states=None) -> list:
         """Controllers, one per channel, streaming the plane ``index`` along data ``axis``.
