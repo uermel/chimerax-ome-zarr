@@ -1188,6 +1188,7 @@ class ChimeraXVolumeTarget:
             add_callback(self._volume_changed)
         if self._display_state is not None:
             self._apply_display_state(volume, self._display_state)
+        self.sync_projection_mode(volume)
         self._record_timing(
             "_create_volume",
             started,
@@ -1459,23 +1460,7 @@ class ChimeraXVolumeTarget:
         overlap = mapped.intersection(context.region)
         masked = base.copy()
         if overlap is not None:
-            if np.count_nonzero(focus.array) == focus.array.size:
-                slices = tuple(
-                    slice(
-                        overlap.start[axis] - context.region.start[axis],
-                        overlap.stop[axis] - context.region.start[axis],
-                    )
-                    for axis in self.displayed_axes
-                )
-                masked[slices] = 0
-            else:
-                _mask_occupied_context(
-                    masked,
-                    context,
-                    focus,
-                    self.displayed_axes,
-                    flatten_axis=self.slice_axis,
-                )
+            masked[_hidden_context(base.shape, context, focus, self.displayed_axes, self.slice_axis)] = 0
         grid.array = masked
         _grid_values_changed(grid, volume)
         self._masked_focus = identity
@@ -1659,14 +1644,13 @@ class ChimeraXVolumeTarget:
             volume.set_parameters(
                 image_colors=[color] * len(volume.image_levels),
                 image_brightness_factor=state.image_brightness_factor,
-                transparency_depth=state.transparency_depth,
+                transparency_depth=state.transparency_depth * self._depth_scale(volume),
                 default_rgba=state.default_rgba,
             )
         finally:
             self._synchronizing_display = guarded
 
-    @staticmethod
-    def _capture_display_state(volume) -> VolumeDisplayState | None:
+    def _capture_display_state(self, volume) -> VolumeDisplayState | None:
         attributes = (
             "image_levels",
             "image_colors",
@@ -1680,7 +1664,7 @@ class ChimeraXVolumeTarget:
             tuple(tuple(value) for value in volume.image_levels),
             tuple(tuple(value) for value in volume.image_colors),
             float(volume.image_brightness_factor),
-            float(volume.transparency_depth),
+            float(volume.transparency_depth) / self._depth_scale(volume),
             tuple(float(value) for value in volume.default_rgba),
         )
 
@@ -1692,11 +1676,76 @@ class ChimeraXVolumeTarget:
                 image_levels=state.image_levels,
                 image_colors=state.image_colors,
                 image_brightness_factor=state.image_brightness_factor,
-                transparency_depth=state.transparency_depth,
+                transparency_depth=state.transparency_depth * self._depth_scale(volume),
                 default_rgba=state.default_rgba,
             )
         finally:
             self._synchronizing_display = guarded
+
+    def _depth_scale(self, volume) -> float:
+        """Factor giving ``volume`` the opacity depth of the whole image.
+
+        ChimeraX scales an image's ``transparency_depth`` by its own smallest
+        box extent, so a small detail window would otherwise be more
+        transparent than the coarse context around it.
+        """
+        if self.slice_axis is not None or volume is self.parent:
+            return 1.0
+        data = getattr(volume, "data", None)
+        if data is None or not hasattr(data, "size"):
+            return 1.0
+        extent = min((size - 1) * step for size, step in zip(data.size, data.step, strict=True))
+        full = self._full_min_extent()
+        if extent <= 0 or full <= 0:
+            return 1.0
+        return full / extent
+
+    def _full_min_extent(self) -> float:
+        cached = getattr(self, "_full_min_extent_value", None)
+        if cached is None:
+            dataset = self.metadata.multiscales.datasets[0]
+            step, _origin = spatial_transform_angstrom(self.metadata.multiscales, dataset)
+            shape = self.source.pyramid.levels[0].shape
+            cached = min((shape[axis] - 1) * step[index] for index, axis in enumerate(self.displayed_axes))
+            self._full_min_extent_value = cached
+        return cached
+
+    def projection_mode(self) -> str:
+        """The image projection mode for every level: the one the whole image gets.
+
+        ChimeraX's "auto" mode depends on a volume's box shape, so a flat
+        coarse context and a cubic detail window would render with different
+        blending (2-D planes versus 3-D) and visibly different brightness.
+        """
+        proxy = self.parent
+        rendering = getattr(proxy, "rendering_options", None)
+        if rendering is not None and rendering.projection_mode != "auto":
+            return rendering.projection_mode
+        dataset = self.metadata.multiscales.datasets[0]
+        step, _origin = spatial_transform_angstrom(self.metadata.multiscales, dataset)
+        shape = self.source.pyramid.levels[0].shape
+        sizes = [shape[axis] * step[index] for index, axis in enumerate(self.displayed_axes)]
+        sizes_xyz = list(reversed(sizes))
+        smallest, middle = sorted(sizes_xyz)[:2]
+        if smallest > 0 and 4 * smallest <= middle:
+            # ChimeraX's own "auto" rule for slab-shaped images.
+            return ("2d-x", "2d-y", "2d-z")[sizes_xyz.index(smallest)]
+        return "3d"
+
+    def sync_projection_mode(self, volume=None) -> None:
+        if self.slice_axis is not None:
+            return
+        mode = self.projection_mode()
+        for other in [volume] if volume is not None else self._level_volumes():
+            rendering = getattr(other, "rendering_options", None)
+            if rendering is None or rendering.projection_mode == mode:
+                continue
+            guarded = self._synchronizing_display
+            self._synchronizing_display = True
+            try:
+                other.set_parameters(projection_mode=mode)
+            finally:
+                self._synchronizing_display = guarded
 
 
 def _initial_image_levels(array: np.ndarray):
@@ -1751,66 +1800,134 @@ def _region_in_level(
     return Region(start, stop)
 
 
-def _mask_occupied_context_separable(
-    masked: np.ndarray,
+def _hidden_context(
+    shape: tuple[int, ...],
+    context: PreparedPublication,
+    focus: PreparedPublication,
+    displayed_axes: tuple[int, ...],
+    flatten_axis: int | None,
+) -> np.ndarray:
+    """Coarse context samples to hide beneath loaded detail.
+
+    ChimeraX interpolates a coarse sample out to its neighbours' centers, so
+    hiding one clears that whole span. A sample is hidden only when loaded
+    (nonzero) detail covers its span; hiding samples the detail only partly
+    covers leaves empty seams between levels.
+    """
+    context_from_focus = np.linalg.solve(context.transform, focus.transform)
+    hidden = _hidden_context_separable(shape, context, focus, displayed_axes, context_from_focus, flatten_axis)
+    if hidden is not None:
+        return hidden
+    # Rotated or flipped level transforms: hide samples holding any loaded
+    # detail sample, then keep a one-sample rim to avoid seams.
+    keep = np.ones(shape, dtype=bool)
+    _mask_occupied_context(keep, context, focus, displayed_axes, flatten_axis=flatten_axis)
+    return _erode_hidden_context(
+        ~keep,
+        [index for index, axis in enumerate(displayed_axes) if axis != flatten_axis],
+    )
+
+
+def _hidden_context_separable(
+    shape: tuple[int, ...],
     context: PreparedPublication,
     focus: PreparedPublication,
     displayed_axes: tuple[int, ...],
     context_from_focus: np.ndarray,
-    base: np.ndarray,
     flatten_axis: int | None,
-) -> bool:
-    """Block-wise ``_mask_occupied_context`` for axis-aligned level transforms.
+) -> np.ndarray | None:
+    """``_hidden_context`` for axis-aligned level transforms, one axis at a time.
 
-    Each displayed axis maps to the context on its own, so the occupied
-    context samples are an OR-reduction of the focus occupancy over runs of
-    focus samples sharing a context index. Returns False if the transform is
-    not axis-aligned with increasing scale.
+    Along each axis, coarse sample ``c`` (cell ``[c, c + 1]`` in context
+    coordinates) is drawn over ``[c - 0.5, c + 1.5]``, clipped to the
+    context's first and last centers. Detail is drawn between its own sample
+    centers, so hiding ``c`` needs loaded detail centers at or beyond both
+    ends and none missing between them. The per-axis tests combine into a box
+    test by applying them axis after axis. Returns None for other transforms.
     """
     ndim = focus.region.ndim
     data = focus.array
     if data.ndim != len(displayed_axes):
-        return False
+        return None
     displayed = list(displayed_axes)
     for axis in displayed:
         others = [column for column in displayed if column != axis]
         if np.any(context_from_focus[axis, others] != 0) or context_from_focus[axis, axis] <= 0:
-            return False
+            return None
+    base = np.asarray(focus.region.start, dtype=np.float64) + 0.5
     constant = base.copy()
     constant[displayed] = 0.0
-    crops, runs, selections = [], [], []
+    covered = data != 0
+    tests = []
     for local_axis, axis in enumerate(displayed):
-        size = masked.shape[local_axis]
+        count = shape[local_axis]
+        fine = data.shape[local_axis]
         if axis == flatten_axis:
-            indices = np.zeros(data.shape[local_axis], dtype=np.int64)
-        else:
-            offset = float(context_from_focus[axis, :ndim] @ constant + context_from_focus[axis, ndim])
-            positions = base[axis] + np.arange(data.shape[local_axis], dtype=np.float64)
-            indices = np.floor(context_from_focus[axis, axis] * positions + offset).astype(np.int64)
-            indices -= context.region.start[axis]
-        keep = np.flatnonzero((indices >= 0) & (indices < size))
-        if not len(keep):
-            return True
-        indices = indices[keep[0] : keep[-1] + 1]
-        starts = np.flatnonzero(np.r_[True, indices[1:] != indices[:-1]])
-        crops.append(slice(int(keep[0]), int(keep[-1]) + 1))
-        runs.append(starts)
-        selections.append(indices[starts])
-    occupied = data[tuple(crops)] != 0
-    # Reduce the most-shrinking axes first; axes without shrinkage need none.
-    order = sorted(range(len(runs)), key=lambda local_axis: len(runs[local_axis]) / occupied.shape[local_axis])
+            # Both levels hold the one slice plane along this axis.
+            tests.append((np.zeros(count, dtype=np.int64), np.zeros(count, dtype=np.int64), np.ones(count, bool)))
+            continue
+        offset = float(context_from_focus[axis, :ndim] @ constant + context_from_focus[axis, ndim])
+        centers = context_from_focus[axis, axis] * (base[axis] + np.arange(fine, dtype=np.float64)) + offset
+        centers -= context.region.start[axis]
+        cells = np.arange(count, dtype=np.float64)
+        lower = np.maximum(cells - 0.5, 0.5)
+        upper = np.minimum(cells + 1.5, count - 0.5)
+        first = np.searchsorted(centers, lower, side="right") - 1
+        last = np.searchsorted(centers, upper, side="left")
+        valid = (first >= 0) & (last < fine)
+        tests.append((np.clip(first, 0, fine - 1), np.clip(last, 0, fine - 1), valid))
+    # Only the samples beneath the detail can be hidden: a contiguous run per axis.
+    spans = []
+    for local_axis, (first, last, valid) in enumerate(tests):
+        indices = np.flatnonzero(valid)
+        if not len(indices):
+            return np.zeros(shape, dtype=bool)
+        span = slice(int(indices[0]), int(indices[-1]) + 1)
+        spans.append(span)
+        tests[local_axis] = (first[span], last[span], valid[span])
+    # Shrink the most-reducing axes first.
+    order = sorted(range(len(tests)), key=lambda local_axis: len(tests[local_axis][2]) / data.shape[local_axis])
     for local_axis in order:
-        if len(runs[local_axis]) != occupied.shape[local_axis]:
-            occupied = np.logical_or.reduceat(occupied, runs[local_axis], axis=local_axis)
-    if all(len(selection) == 1 or np.all(np.diff(selection) == 1) for selection in selections):
-        block = tuple(slice(int(selection[0]), int(selection[-1]) + 1) for selection in selections)
-        masked[block][occupied] = 0
-        return True
-    block = np.ix_(*selections)
-    region = masked[block]
-    region[occupied] = 0
-    masked[block] = region
-    return True
+        first, last, valid = tests[local_axis]
+        mask_shape = [1] * covered.ndim
+        mask_shape[local_axis] = len(valid)
+        reduced_shape = list(covered.shape)
+        reduced_shape[local_axis] = len(valid)
+        if covered.all():
+            covered = np.broadcast_to(valid.reshape(mask_shape), reduced_shape).copy()
+            continue
+        # AND over runs between window ends, then over each window's few runs.
+        breaks = np.unique(np.concatenate((first, last + 1)))
+        breaks = breaks[breaks < covered.shape[local_axis]]
+        runs = np.logical_and.reduceat(covered, breaks, axis=local_axis)
+        run_first = np.searchsorted(breaks, first)
+        run_stop = np.searchsorted(breaks, last + 1)
+        result = np.take(runs, run_first, axis=local_axis)
+        for step in range(1, int((run_stop - run_first).max())):
+            result &= np.take(runs, np.minimum(run_first + step, run_stop - 1), axis=local_axis)
+        covered = result & valid.reshape(mask_shape)
+    hidden = np.zeros(shape, dtype=bool)
+    hidden[tuple(spans)] = covered
+    return hidden
+
+
+def _erode_hidden_context(hidden: np.ndarray, axes) -> np.ndarray:
+    """Shrink the hidden coarse samples by one along ``axes``.
+
+    Keeps a one-sample rim beneath the detail edge so the context fades out
+    under the detail instead of beside it. The array's edges are image edges.
+    """
+    eroded = hidden.copy()
+    for axis in axes:
+        if hidden.shape[axis] < 3:
+            continue
+        lower = [slice(None)] * hidden.ndim
+        upper = [slice(None)] * hidden.ndim
+        inner = [slice(None)] * hidden.ndim
+        lower[axis], upper[axis], inner[axis] = slice(None, -2), slice(2, None), slice(1, -1)
+        current = eroded.copy()
+        eroded[tuple(inner)] &= current[tuple(lower)] & current[tuple(upper)]
+    return eroded
 
 
 def _mask_occupied_context(
@@ -1830,8 +1947,6 @@ def _mask_occupied_context(
     ndim = focus.region.ndim
     base = np.asarray(focus.region.start, dtype=np.float64) + 0.5
     data = focus.array
-    if _mask_occupied_context_separable(masked, context, focus, displayed_axes, context_from_focus, base, flatten_axis):
-        return
     for leading in range(data.shape[0]):
         occupied = np.argwhere(data[leading] != 0)
         if not len(occupied):
@@ -2469,6 +2584,11 @@ class LodstoneZarrModel(Model):
 
     def _proxy_changed(self, proxy, change: str) -> None:
         """Translate native plane edits (Volume Viewer, move planes, orthoplanes) into streaming."""
+        if self.slice_axis is None and change == "rendering options changed":
+            # A projection mode chosen for the channel applies to all its levels.
+            for controller in self.controllers:
+                if controller.target.parent is proxy:
+                    controller.target.sync_projection_mode()
         if self._syncing_region or self.slice_axis is None:
             return
         if change not in {"region changed", "rendering options changed", "display style changed"}:

@@ -682,7 +682,7 @@ def test_lodstone_target_keeps_coarse_context_and_user_contrast(monkeypatch):
     coarse_key = TileKey(1, (0, 0, 0), selection)
     fine_key = TileKey(0, (0, 0, 0), selection)
     coarse_region = Region((0, 0, 0, 0), (1, 4, 4, 4))
-    fine_region = Region((0, 2, 2, 2), (1, 6, 6, 6))
+    fine_region = Region((0, 0, 0, 0), (1, 6, 6, 6))
     coarse_tile = Tile(coarse_key, coarse_region, 0.0, 0)
     fine_tile = Tile(fine_key, fine_region, 0.0, 1)
     plan = Plan(
@@ -694,8 +694,7 @@ def test_lodstone_target_keeps_coarse_context_and_user_contrast(monkeypatch):
     target.register_plan(plan, 1, "test")
     prepared = target.stage_prepare(None, plan)
     target.prepare(None, plan, prepared)
-    sparse_focus = np.zeros(fine_region.shape, dtype=np.uint16)
-    sparse_focus[(0, 1, 1, 1)] = 100
+    sparse_focus = np.full(fine_region.shape, 100, dtype=np.uint16)
     target.stage(
         [
             Update(
@@ -728,8 +727,10 @@ def test_lodstone_target_keeps_coarse_context_and_user_contrast(monkeypatch):
     assert context_window.level == 1
     assert context_volume.display and focus_volume.display
     assert focus_volume.image_levels == context_volume.image_levels
-    masked_context = np.count_nonzero(context_grid.array == 0)
-    assert 0 < masked_context < context_grid.array.size
+    # Coarse samples 0 and 1 are drawn out to centers 0.5 .. 2.5, inside the
+    # detail's centers 0.25 .. 2.75 (coarse units); sample 2 reaches 3.5.
+    hidden = context_grid.array.reshape(4, 4, 4) == 0
+    assert hidden[:2, :2, :2].all() and np.count_nonzero(hidden) == 8
 
     focus_volume.set_parameters(image_levels=[(20.0, 0.0), (40.0, 1.0)])
     assert context_volume.image_levels == [(20.0, 0.0), (40.0, 1.0)]
@@ -926,11 +927,12 @@ def test_lodstone_slice_masks_context_whose_plane_sits_at_another_depth():
 
     half = np.zeros((1, 8, 8), np.uint8)
     half[0, :, :4] = 5
-    # Coarse sample (y, x) holds finest samples 4y-2 .. 4y+1, clipped to the image.
+    # Finest centers sit at coarse -0.25 .. 1.5. Coarse sample 0 is drawn out to
+    # the next center, 0.5 .. 1.5, inside the detail; sample 1 reaches 2.5,
+    # beyond it, and hiding it would leave a seam. Half the detail covers neither.
     full_mask = np.full((4, 4), 7)
-    full_mask[:2, :2] = 0
+    full_mask[0, 0] = 0
     half_mask = np.full((4, 4), 7)
-    half_mask[:2, :1] = 0
     for data, expected in ((focus.array, full_mask), (half, half_mask)):
         grid = SimpleNamespace(array=None)
         volume = object()
@@ -1397,38 +1399,48 @@ def test_lodstone_in_place_refresh_rebuilds_multichannel_blend():
     assert calls == ["grid"]
 
 
-@pytest.mark.parametrize("flatten_axis", [None, 2])
-def test_lodstone_blockwise_context_mask_matches_per_sample_mask(monkeypatch, flatten_axis):
-    import src.lodstone_adapter as adapter
-    from src.lodstone_adapter import PreparedPublication
+@pytest.mark.parametrize(
+    ("start", "values", "expected"),
+    [
+        # Detail centers at coarse 2.125 .. 5.875: samples 3 and 4 are drawn
+        # (center to neighbouring center) entirely over loaded detail.
+        (8, np.ones(16), [0, 0, 0, 1, 1, 0, 0, 0]),
+        # From the image edge, where the context starts at its first center.
+        (0, np.ones(24), [1, 1, 1, 1, 1, 0, 0, 0]),
+        # One missing detail sample keeps the two coarse samples drawn over it.
+        (0, np.r_[np.ones(12), 0, np.ones(11)], [1, 1, 0, 0, 1, 0, 0, 0]),
+    ],
+)
+def test_lodstone_context_hides_only_samples_drawn_over_loaded_detail(start, values, expected):
+    from src.lodstone_adapter import PreparedPublication, _hidden_context
 
-    def publication(region, array, scale, shift):
-        transform = np.eye(5)
-        transform[1:4, 1:4] = np.diag(scale)
-        transform[1:4, 4] = shift
+    def publication(region, array, scale):
+        transform = np.diag([1.0, 1.0, scale, 1.0])
         return PreparedPublication(1, 0, 0, region, array, transform, None, array.nbytes, None, "test")
 
-    rng = np.random.default_rng(3)
-    focus_array = (rng.random((10, 12, 14)) > 0.7).astype(np.uint8)
-    if flatten_axis is not None:
-        focus_array = focus_array[:, :1, :].copy()
-    focus_region = Region(
-        (0, 3, 5, 7),
-        (1, 3 + focus_array.shape[0], 5 + focus_array.shape[1], 7 + focus_array.shape[2]),
-    )
-    context_shape = (7, 1, 9) if flatten_axis is not None else (7, 8, 9)
-    context_region = Region((0, 1, 2, 3), (1, 1 + context_shape[0], 2 + context_shape[1], 3 + context_shape[2]))
-    focus = publication(focus_region, focus_array, (1.0, 1.0, 1.0), (0.0, 0.0, 0.0))
-    context = publication(context_region, np.ones(context_shape, np.uint8), (2.0, 2.0, 2.0), (0.5, -1.0, 1.0))
+    focus_array = np.asarray(values, np.uint8).reshape(1, 1, -1)
+    focus = publication(Region((0, 0, start), (1, 1, start + focus_array.shape[2])), focus_array, 1.0)
+    context = publication(Region((0, 0, 0), (1, 1, 8)), np.ones((1, 1, 8), np.uint8), 4.0)
 
-    fast = context.array.copy()
-    adapter._mask_occupied_context(fast, context, focus, (1, 2, 3), flatten_axis=flatten_axis)
-    monkeypatch.setattr(adapter, "_mask_occupied_context_separable", lambda *args: False)
-    reference = context.array.copy()
-    adapter._mask_occupied_context(reference, context, focus, (1, 2, 3), flatten_axis=flatten_axis)
+    hidden = _hidden_context((1, 1, 8), context, focus, (0, 1, 2), None)
 
-    assert np.count_nonzero(reference == 0) > 0
-    np.testing.assert_array_equal(fast, reference)
+    np.testing.assert_array_equal(hidden[0, 0], expected)
+
+
+def test_lodstone_context_hiding_with_rotated_levels_keeps_a_rim():
+    from src.lodstone_adapter import PreparedPublication, _hidden_context
+
+    def publication(region, array, transform):
+        return PreparedPublication(1, 0, 0, region, array, transform, None, array.nbytes, None, "test")
+
+    flip = np.diag([1.0, -1.0, -1.0, 1.0])
+    flip[1:3, 3] = 8.0
+    focus = publication(Region((0, 0, 0), (1, 8, 8)), np.ones((1, 8, 8), np.uint8), flip)
+    context = publication(Region((0, 0, 0), (1, 8, 8)), np.ones((1, 8, 8), np.uint8), np.eye(4))
+
+    hidden = _hidden_context((1, 8, 8), context, focus, (0, 1, 2), 0)
+
+    assert hidden[0, 1:-1, 1:-1].all()
 
 
 def test_lodstone_controller_skips_coverage_equivalent_plan_submissions():
