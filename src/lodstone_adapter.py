@@ -572,10 +572,37 @@ class ChimeraXVolumeTarget:
         low, high = np.percentile(values, SLICE_CONTRAST_PERCENTILES)
         return (float(low), float(high))
 
+    def _progress_level(self, changes) -> int | None:
+        """Level whose partial window to show for these resident changes.
+
+        Normally the planned detail level. While nothing else is on screen,
+        the coarse context level fills in progressively too, so a slow first
+        load shows data instead of a black view.
+        """
+        levels = {change.window.level for change in changes if change.window.key_regions}
+        if self._planned_target_level in levels:
+            return self._planned_target_level
+        if self._context_level in levels and self._context_still_filling():
+            return self._context_level
+        return None
+
+    def _context_still_filling(self) -> bool:
+        """True while the screen shows nothing but this timepoint's partial context.
+
+        Once detail or another timepoint is shown, that stays on screen until
+        the context level has fully loaded.
+        """
+        return all(
+            level == self._context_level and self._is_current_time(self._publication_context.get(candidate[1][2]))
+            for level, candidate in self._front_resources.items()
+        )
+
     def _publish_progress(self, changes) -> None:
         """Show a streaming level's partially loaded window, at a bounded rate."""
-        level = self._planned_target_level
-        if level is None or self._closed or getattr(self.owner, "deleted", False):
+        if self._closed or getattr(self.owner, "deleted", False):
+            return
+        level = self._progress_level(changes)
+        if level is None:
             return
         now = perf_counter()
         interval = SLICE_PROGRESS_INTERVAL_S if self.slice_axis is not None else VOLUME_PROGRESS_INTERVAL_S
@@ -599,9 +626,7 @@ class ChimeraXVolumeTarget:
             # texture in place instead of building another volume.
             _array, grid, volume = resource
             grid.array = array
-            values_changed = getattr(grid, "values_changed", None)
-            if values_changed is not None:
-                values_changed()
+            _grid_values_changed(grid, volume)
             self.resources[window] = (array, grid, volume)
             self._publication_context[volume] = replace(previous, array=array, bytes=array.nbytes)
             if self._display_state is None and self.slice_axis is None:
@@ -863,9 +888,7 @@ class ChimeraXVolumeTarget:
             return False
         buffer = np.expand_dims(array, axis=0) if len(self.displayed_axes) == 2 else array
         grid.array = buffer
-        values_changed = getattr(grid, "values_changed", None)
-        if values_changed is not None:
-            values_changed()
+        _grid_values_changed(grid, volume)
         resource = (buffer, grid, volume)
         if window in self.resources and self.resources[window][2] is volume:
             self.resources[window] = resource
@@ -1407,11 +1430,9 @@ class ChimeraXVolumeTarget:
         candidate = self._front_resources.get(self._context_level)
         if candidate is None or self._masked_focus is None:
             return
-        _window, (base, grid, _volume) = candidate
+        _window, (base, grid, volume) = candidate
         grid.array = base
-        values_changed = getattr(grid, "values_changed", None)
-        if values_changed is not None:
-            values_changed()
+        _grid_values_changed(grid, volume)
         self._masked_focus = None
 
     def _mask_context(self, focus: PreparedPublication) -> None:
@@ -1456,9 +1477,7 @@ class ChimeraXVolumeTarget:
                     flatten_axis=self.slice_axis,
                 )
         grid.array = masked
-        values_changed = getattr(grid, "values_changed", None)
-        if values_changed is not None:
-            values_changed()
+        _grid_values_changed(grid, volume)
         self._masked_focus = identity
 
     def _retire_window(self, window: ResidentWindow) -> None:
@@ -1697,6 +1716,21 @@ def _initial_image_levels(array: np.ndarray):
     if not high > low:
         return [(low, 1.0), (low + 1.0, 1.0)]
     return [(low, 0.0), (max(mid, low), 0.8), (high, 1.0)]
+
+
+def _grid_values_changed(grid: object, volume: object) -> None:
+    """Tell ChimeraX a streamed grid's values were replaced in place.
+
+    ChimeraX drops the image's own textures, but a multichannel blend keeps
+    its combined texture, so refresh the blend too.
+    """
+    values_changed = getattr(grid, "values_changed", None)
+    if values_changed is not None:
+        values_changed()
+    image = getattr(volume, "_image", None)
+    blend = getattr(image, "_blend_image", None) if image is not None else None
+    if blend is not None:
+        blend.map_values_changed()
 
 
 def _region_in_level(

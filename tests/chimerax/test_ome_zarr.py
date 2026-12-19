@@ -1345,6 +1345,58 @@ def test_lodstone_new_timepoint_hides_detail_of_the_previous_one():
     assert context.display and not focus.display
 
 
+def test_lodstone_context_level_fills_in_only_while_nothing_else_is_shown():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import PreparedPublication
+
+    def publication(level, time):
+        array = np.ones((1, 2, 2), np.uint8)
+        region = Region((time, 0, 0, 0), (time + 1, 1, 2, 2))
+        return PreparedPublication(1, 0, level, region, array, np.eye(5), None, 4, None, "test")
+
+    def change(level, loaded):
+        return SimpleNamespace(window=SimpleNamespace(level=level, key_regions={0: None} if loaded else {}))
+
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target._time_axis = 0
+    target.time_index = 0
+    target._planned_target_level = 0
+    target._context_level = 2
+    target._front_resources = {}
+    target._publication_context = {}
+
+    # The empty detail window does not hide a filling context window.
+    assert target._progress_level([change(0, False), change(2, True)]) == 2
+    assert target._progress_level([change(0, True), change(2, True)]) == 0
+
+    volume = type("Volume", (), {})
+    context = volume()
+    target._front_resources = {2: (None, (None, None, context))}
+    target._publication_context = {context: publication(2, 0)}
+    assert target._progress_level([change(2, True)]) == 2
+
+    # Another timepoint stays on screen until its context has fully loaded.
+    target.time_index = 1
+    assert target._progress_level([change(2, True)]) is None
+
+
+def test_lodstone_in_place_refresh_rebuilds_multichannel_blend():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import _grid_values_changed
+
+    calls = []
+    grid = SimpleNamespace(values_changed=lambda: calls.append("grid"))
+    blend = SimpleNamespace(map_values_changed=lambda: calls.append("blend"))
+    _grid_values_changed(grid, SimpleNamespace(_image=SimpleNamespace(_blend_image=blend)))
+    assert calls == ["grid", "blend"]
+
+    calls.clear()
+    _grid_values_changed(grid, SimpleNamespace(_image=None))
+    assert calls == ["grid"]
+
+
 def test_lodstone_controller_skips_coverage_equivalent_plan_submissions():
     key0 = TileKey(0, (0, 0, 0), (-1, -1, -1))
     key1 = TileKey(0, (0, 0, 1), (-1, -1, -1))
