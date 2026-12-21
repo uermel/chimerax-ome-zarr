@@ -20,6 +20,12 @@ class _MyAPI(BundleAPI):
                 return NGFFFetcherInfo()
 
     @staticmethod
+    def register_command(bundle_info, command_info, logger):
+        from .cmd import register_command
+
+        register_command(command_info.name, logger)
+
+    @staticmethod
     def get_class(name):
         if name == "LodstoneZarrModel":
             from .lodstone_adapter import LodstoneZarrModel

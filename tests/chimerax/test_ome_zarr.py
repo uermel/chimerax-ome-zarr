@@ -14,6 +14,8 @@ from src.lodstone_adapter import (
     ChimeraXVolumeTarget,
     LodstoneVolumeController,
     LodstoneZarrModel,
+    _pyramid_in_view,
+    context_level_count,
     source_from_group,
 )
 from src.map_data.ome_metadata import (
@@ -297,6 +299,153 @@ def test_lodstone_source_preserves_axes_chunks_and_angstrom_transforms(zarr_form
     np.testing.assert_allclose(level.voxel_to_world[:-1, -1], (0, 50, 60, 70))
 
 
+def _grid_extent(grid):
+    """Distance from the first to the last grid point along x, y, z."""
+    return tuple((size - 1) * step for size, step in zip(reversed(grid.matrix.shape), grid.step, strict=True))
+
+
+def test_lodstone_bounds_span_finest_level_when_coarsest_is_one_voxel(monkeypatch):
+    # Deep pyramids end in a 1x1x1 level. Bounds built from it have zero size,
+    # so ChimeraX would fit the camera onto a point inside the data.
+    group, _data = _make_image(2, ["space", "space", "space"], (8, 12, 16))
+    _add_coarse_level(group, 2, np.zeros((1, 1, 1), dtype=np.uint16), [8, 12, 16])
+    metadata = parse_ome_zarr_metadata(group)
+    source = source_from_group(group, metadata)
+    assert source.pyramid.levels[-1].shape == (1, 1, 1)
+
+    class Grid:
+        def __init__(self, matrix, *, origin, step, name):
+            self.matrix, self.origin, self.step, self.name = matrix, origin, step, name
+
+    class Volume:
+        def __init__(self, grid, session):
+            self.grid, self.session, self.display = grid, session, False
+
+        def update_drawings(self):
+            pass
+
+    monkeypatch.setattr("src.lodstone_adapter.ArrayGridData", Grid)
+    monkeypatch.setattr(
+        "src.lodstone_adapter.volume_from_grid_data",
+        lambda grid, session, **_kwargs: Volume(grid, session),
+    )
+    session = type("Session", (), {"main_view": type("MainView", (), {"redraw_needed": False})()})()
+    owner = type("Owner", (), {"session": session, "add": lambda self, models: None})()
+
+    target = ChimeraXVolumeTarget(
+        owner,
+        source,
+        metadata,
+        (0, 1, 2),
+        name="deep",
+        channel_index=0,
+        time_index=0,
+        gpu_budget=1024**2,
+    )
+
+    bounds_grid = target._bounds_resource[1]
+    finest_step, finest_origin = spatial_transform_angstrom(metadata.multiscales, metadata.multiscales.datasets[0])
+    assert bounds_grid.origin == pytest.approx(tuple(reversed(finest_origin)))
+    # Grid points spanning the first to last finest-level voxel centers (x, y, z).
+    assert _grid_extent(bounds_grid) == pytest.approx(
+        tuple((size - 1) * step for size, step in zip((16, 12, 8), reversed(finest_step), strict=True)),
+    )
+
+
+def test_lodstone_context_ends_at_first_level_that_fits_the_budget():
+    # z, y, x levels of a deep pyramid; the tail shrinks to a single voxel.
+    shapes = [(1024, 2048, 2048), (512, 1024, 1024), (256, 512, 512), (128, 256, 256), (2, 4, 4), (1, 1, 1)]
+    arrays = [type("A", (), {"shape": shape, "dtype": np.dtype(np.uint8)})() for shape in shapes]
+    # 256x512x512 bytes = 64 MiB fits exactly; nothing coarser is streamed.
+    assert context_level_count(arrays, (0, 1, 2), max_extent=512, max_bytes=64 * 1024**2) == 3
+    # A tighter byte budget moves the context one level coarser.
+    assert context_level_count(arrays, (0, 1, 2), max_extent=512, max_bytes=8 * 1024**2) == 4
+    # When no level fits, every level is kept.
+    assert context_level_count(arrays[:2], (0, 1, 2), max_extent=512, max_bytes=64 * 1024**2) == 2
+
+    group, _data = _make_image(2, ["space", "space", "space"], (8, 12, 16))
+    _add_coarse_level(group, 2, np.zeros((1, 1, 1), dtype=np.uint16), [8, 12, 16])
+    assert len(source_from_group(group).pyramid.levels) == 2
+    limited = source_from_group(group, context_limits=(16, 1024**2))
+    assert [level.shape for level in limited.pyramid.levels] == [(8, 12, 16)]
+
+
+def test_lodstone_planning_skips_views_that_cannot_see_the_image():
+    group, _data = _make_image(2, ["space", "space", "space"], (8, 12, 16))
+    pyramid = source_from_group(group).pyramid
+
+    level = pyramid.levels[0]
+    extent_z, extent_y, extent_x = np.asarray(level.shape) * np.diag(level.voxel_to_world)[:3]
+
+    def view(offset_x):
+        # Orthographic clip transform for local (z, y, x) coordinates: the image
+        # spans clip x in [-offset_x, 1 - offset_x], y in [0, 1], depth in [0, 1].
+        world_to_clip = np.array(
+            [
+                [0, 0, 1 / extent_x, -offset_x],
+                [0, 1 / extent_y, 0, 0],
+                [1 / extent_z, 0, 0, 0],
+                [0, 0, 0, 1],
+            ],
+            dtype=np.float64,
+        )
+        return View(
+            displayed_axes=(0, 1, 2),
+            index=(None, None, None),
+            viewport=(100, 100),
+            world_to_clip=world_to_clip,
+        )
+
+    assert _pyramid_in_view(pyramid, view(0.0))
+    assert _pyramid_in_view(pyramid, view(1.5))  # partly visible
+    assert not _pyramid_in_view(pyramid, view(3.0))  # entirely to one side
+
+
+def test_lodstone_status_line_reports_planning_progress_and_completion():
+    from types import SimpleNamespace
+
+    def controller(phase, *, wanted=0, done=0, resident=0, read=0, level=None, shown=None):
+        progress = done / wanted if wanted else 1.0
+        status = (
+            None
+            if phase in {"starting", "planning"}
+            else SimpleNamespace(wanted=wanted, resident=resident, progress=progress, bytes_read=read)
+        )
+        window = None if shown is None else SimpleNamespace(level=shown)
+        return SimpleNamespace(
+            phase=phase,
+            last_status=status,
+            planned_level=level,
+            target=SimpleNamespace(current_window=window),
+        )
+
+    def message(*controllers):
+        model = SimpleNamespace(
+            status_title="cell",
+            controllers=list(controllers),
+            level_label=lambda level: f"level s{level}",
+        )
+        return LodstoneZarrModel.stream_status_message(model)
+
+    assert message(controller("starting")) == "cell: fetching a coarse overview…"
+    assert message(controller("planning"), controller("complete", shown=3)) == (
+        "cell: choosing the detail to load for this view…"
+    )
+    assert (
+        message(
+            # resident includes blocks kept from the previous view; it must not inflate progress
+            controller("loading", wanted=60, done=15, resident=90, read=2 * 1024**2, level=2),
+            controller("loading", wanted=40, done=15, resident=70, read=1024**2, level=2),
+        )
+        == "cell: loading level s2 — 30/100 blocks (30%), 3.0 MiB read"
+    )
+    assert message(controller("complete", shown=2), controller("complete", shown=2)) == (
+        "cell: showing level s2, loading complete"
+    )
+    assert message(controller("out of view")) == "cell: not in view"
+    assert message(controller("failed"), controller("complete", shown=1)) == "cell: streaming failed, see the log"
+
+
 def test_lodstone_target_uses_offset_bounded_resident_window(monkeypatch):
     group, _data = _make_image(
         3,
@@ -367,8 +516,7 @@ def test_lodstone_target_uses_offset_bounded_resident_window(monkeypatch):
         gpu_budget=1024**2,
     )
     bounds_grid = target._bounds_resource[1]
-    assert bounds_grid.matrix.shape == (2, 2, 2)
-    assert bounds_grid.step == pytest.approx((390, 290, 190))
+    assert _grid_extent(bounds_grid) == pytest.approx((390, 290, 190))
     key = TileKey(0, (0, 0, 0), (0, -1, -1, -1))
     region = Region((0, 4, 5, 6), (1, 8, 10, 12))
     tile = Tile(key, region, 0.0)
@@ -534,7 +682,7 @@ def test_lodstone_target_keeps_coarse_context_and_user_contrast(monkeypatch):
     coarse_key = TileKey(1, (0, 0, 0), selection)
     fine_key = TileKey(0, (0, 0, 0), selection)
     coarse_region = Region((0, 0, 0, 0), (1, 4, 4, 4))
-    fine_region = Region((0, 2, 2, 2), (1, 6, 6, 6))
+    fine_region = Region((0, 0, 0, 0), (1, 6, 6, 6))
     coarse_tile = Tile(coarse_key, coarse_region, 0.0, 0)
     fine_tile = Tile(fine_key, fine_region, 0.0, 1)
     plan = Plan(
@@ -546,8 +694,7 @@ def test_lodstone_target_keeps_coarse_context_and_user_contrast(monkeypatch):
     target.register_plan(plan, 1, "test")
     prepared = target.stage_prepare(None, plan)
     target.prepare(None, plan, prepared)
-    sparse_focus = np.zeros(fine_region.shape, dtype=np.uint16)
-    sparse_focus[(0, 1, 1, 1)] = 100
+    sparse_focus = np.full(fine_region.shape, 100, dtype=np.uint16)
     target.stage(
         [
             Update(
@@ -568,15 +715,22 @@ def test_lodstone_target_keeps_coarse_context_and_user_contrast(monkeypatch):
     target.phase_complete(None, plan, 0, target.stage_phase(None, plan, 0))
     context_window, (_base, context_grid, context_volume) = target._front_resources[1]
     assert context_volume.display
-    assert context_volume.image_levels == [(1.0, 0.0), (64.0, 1.0)]
+    # ChimeraX's default image levels: dark at the 10th percentile, 0.8 at the
+    # 99th, full at the maximum, so dim background does not fill the box.
+    low, mid, high = context_volume.image_levels
+    assert low == (pytest.approx(np.quantile(coarse, 0.10)), 0.0)
+    assert mid == (pytest.approx(np.quantile(coarse, 0.99)), 0.8)
+    assert high == (64.0, 1.0)
 
     target.phase_complete(None, plan, 1, target.stage_phase(None, plan, 1))
     _focus_window, (_focus, _focus_grid, focus_volume) = target._front_resources[0]
     assert context_window.level == 1
     assert context_volume.display and focus_volume.display
     assert focus_volume.image_levels == context_volume.image_levels
-    masked_context = np.count_nonzero(context_grid.array == 0)
-    assert 0 < masked_context < context_grid.array.size
+    # Coarse samples 0 and 1 are drawn out to centers 0.5 .. 2.5, inside the
+    # detail's centers 0.25 .. 2.75 (coarse units); sample 2 reaches 3.5.
+    hidden = context_grid.array.reshape(4, 4, 4) == 0
+    assert hidden[:2, :2, :2].all() and np.count_nonzero(hidden) == 8
 
     focus_volume.set_parameters(image_levels=[(20.0, 0.0), (40.0, 1.0)])
     assert context_volume.image_levels == [(20.0, 0.0), (40.0, 1.0)]
@@ -610,7 +764,196 @@ def test_lodstone_snapshot_is_immutable_and_upload_bounded():
         snapshot[...] = 2
 
 
-def test_chimerax_dispatcher_runs_one_callback_per_graphics_cycle():
+def _slice_pyramid():
+    from types import SimpleNamespace
+
+    def level(scale, offset, shape):
+        transform = np.diag([scale, scale, scale, 1.0])
+        transform[:3, 3] = offset
+        return SimpleNamespace(voxel_to_world=transform, shape=shape)
+
+    # Level 1 halves level 0, with OME's half-voxel offset between centers.
+    return SimpleNamespace(levels=[level(1.0, 0.0, (16, 16, 16)), level(2.0, 0.5, (8, 8, 8))])
+
+
+def test_lodstone_slice_snapshot_keeps_only_the_selected_plane():
+    # Overview tiles span whole chunks along the hidden axis. Drawn opaque,
+    # the extra planes of a coarse context window would hide the detail plane.
+    from types import SimpleNamespace
+
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target.source = SimpleNamespace(pyramid=_slice_pyramid())
+    target.displayed_axes = (0, 1, 2)
+    target.slice_axis = 0
+    target.slice_index = 9
+    target.max_focus_dimension = 64
+    target.snapshot_budget = target.upload_budget = 1024**2
+    region = Region((0, 0, 0), (8, 8, 8))
+    planes = np.broadcast_to(np.arange(8, dtype=np.uint8)[:, None, None], region.shape).copy()
+    window = ResidentWindow(1, region, planes, np.eye(4))
+
+    snapshot, bounded_region = target._bounded_snapshot(window)
+
+    # Finest plane 9 lies at world 9, nearest level-1 plane (9 - 0.5) / 2 = 4.25.
+    assert snapshot.shape == (1, 8, 8)
+    assert np.all(snapshot == 4)
+    assert bounded_region == Region((4, 0, 0), (5, 8, 8))
+
+
+def test_lodstone_slice_plane_change_reslices_resident_context_at_once():
+    # The coarse context window holds many planes. Moving the slice must show
+    # the new plane from it right away instead of sliding the old image along.
+    import threading
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import PreparedPublication
+
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target.source = SimpleNamespace(pyramid=_slice_pyramid())
+    target.resident = SimpleNamespace(lock=threading.Lock())
+    target.displayed_axes = (0, 1, 2)
+    target.slice_axis = 0
+    target.slice_index = 9
+    target.max_focus_dimension = 64
+    target.snapshot_budget = target.upload_budget = 1024**2
+    target._context_level = 1
+    target._masked_focus = None
+    target._front_resource = None
+    target._channel_active = lambda: True
+    target._place_slice_volume = lambda volume, level: None
+    target._refresh_proxy = lambda: None
+    target.redraw = lambda: None
+    target.parent = None
+
+    region = Region((0, 0, 0), (8, 8, 8))
+    planes = np.broadcast_to(np.arange(8, dtype=np.uint8)[:, None, None], region.shape).copy()
+    context_window = ResidentWindow(1, region, planes, np.eye(4))
+    focus_window = ResidentWindow(0, Region((9, 0, 0), (10, 16, 16)), np.full((1, 16, 16), 3, np.uint8), np.eye(4))
+
+    def resource(window):
+        array, snapshot_region = target._bounded_snapshot(window)
+        grid = SimpleNamespace(array=array, values_changed=lambda: None)
+        volume = type("Volume", (), {"deleted": False, "display": True, "data": grid})()
+        publication = PreparedPublication(
+            request_epoch=1,
+            channel=0,
+            level=window.level,
+            region=snapshot_region,
+            array=array,
+            transform=window.transform,
+            coverage=None,
+            bytes=array.nbytes,
+            value_range=None,
+            reason="test",
+        )
+        return (array, grid, volume), publication
+
+    context_resource, context_publication = resource(context_window)
+    back_resource, back_publication = resource(context_window)
+    back_resource[2].display = False
+    focus_resource, focus_publication = resource(focus_window)
+    # The window's newest volume is a back buffer not shown yet; the front
+    # volume on screen is a different one and must follow the plane too.
+    target.resources = {context_window: back_resource, focus_window: focus_resource}
+    target._front_resources = {1: (context_window, context_resource), 0: (focus_window, focus_resource)}
+    target._back_resources = {1: (context_window, back_resource)}
+    target._publication_context = {
+        context_resource[2]: context_publication,
+        back_resource[2]: back_publication,
+        focus_resource[2]: focus_publication,
+    }
+    target.current_window = focus_window
+    assert np.all(context_resource[1].array == 4)
+
+    # Finest plane 13 maps to level-1 plane (13 - 0.5) / 2 = 6.25 -> 6.
+    target.slice_index = 13
+    target.plane_changed()
+
+    base, grid, volume = target._front_resources[1][1]
+    assert volume is context_resource[2]
+    assert np.all(grid.array == 6) and base is grid.array
+    assert volume.display
+    assert target._publication_context[volume].region == Region((6, 0, 0), (7, 8, 8))
+    back_base, back_grid, back_volume = target.resources[context_window]
+    assert back_volume is back_resource[2] and target._back_resources[1][1][0] is back_base
+    assert np.all(back_grid.array == 6) and not back_volume.display
+    # The one-plane focus window cannot follow; it hides until restreamed.
+    assert not focus_resource[2].display
+
+
+def test_lodstone_slice_view_is_planned_at_the_plane_depth():
+    from types import SimpleNamespace
+
+    controller = LodstoneVolumeController.__new__(LodstoneVolumeController)
+    controller.source = SimpleNamespace(pyramid=_slice_pyramid())
+    controller.index = (9, None, None)
+    assert controller._plane_world_position(0) == pytest.approx(9.0)
+
+    controller._signature = controller._active_coverage = "previous"
+    controller.set_index((10, None, None))
+    assert controller.index == (10, None, None)
+    # A new plane must replan although the camera has not moved.
+    assert controller._signature is None and controller._active_coverage is None
+
+
+def test_lodstone_slice_masks_context_whose_plane_sits_at_another_depth():
+    # A coarse context plane's center rarely matches the detail plane's depth.
+    # Masking must still clear the context under the detail, or the context
+    # drawn nearer the camera hides the streamed detail.
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import PreparedPublication
+
+    def publication(level, region, array, transform):
+        return PreparedPublication(
+            request_epoch=1,
+            channel=0,
+            level=level,
+            region=region,
+            array=array,
+            transform=transform,
+            coverage=None,
+            bytes=array.nbytes,
+            value_range=None,
+            reason="test",
+        )
+
+    coarse = np.diag([4.0, 4.0, 4.0, 1.0])
+    coarse[:3, 3] = 1.5
+    # Finest plane 8 (center 1.625 in coarse coordinates) rounds to coarse
+    # plane 2, but its extent [1.625, 1.875] lies inside coarse plane 1.
+    context = publication(1, Region((2, 0, 0), (3, 4, 4)), np.full((1, 4, 4), 7, np.uint8), coarse)
+    focus = publication(0, Region((8, 0, 0), (9, 8, 8)), np.full((1, 8, 8), 5, np.uint8), np.eye(4))
+
+    half = np.zeros((1, 8, 8), np.uint8)
+    half[0, :, :4] = 5
+    # Finest centers sit at coarse -0.25 .. 1.5. Coarse sample 0 is drawn out to
+    # the next center, 0.5 .. 1.5, inside the detail; sample 1 reaches 2.5,
+    # beyond it, and hiding it would leave a seam. Half the detail covers neither.
+    full_mask = np.full((4, 4), 7)
+    full_mask[0, 0] = 0
+    half_mask = np.full((4, 4), 7)
+    for data, expected in ((focus.array, full_mask), (half, half_mask)):
+        grid = SimpleNamespace(array=None)
+        volume = object()
+        target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+        target.displayed_axes = (0, 1, 2)
+        target.slice_axis = 0
+        target._context_level = 1
+        target._masked_focus = None
+        target._front_resources = {1: (None, (context.array, grid, volume))}
+        target._publication_context = {volume: context}
+
+        target._mask_context(publication(0, focus.region, data, np.eye(4)))
+
+        np.testing.assert_array_equal(grid.array[0], expected)
+
+
+def test_chimerax_dispatcher_drains_cheap_callbacks_within_a_frame_budget():
+    import time
+
+    from src.lodstone_adapter import DISPATCH_BUDGET_MS
+
     class Triggers:
         def add_handler(self, _name, callback):
             self.callback = callback
@@ -619,13 +962,21 @@ def test_chimerax_dispatcher_runs_one_callback_per_graphics_cycle():
     triggers = Triggers()
     dispatcher = ChimeraXDispatcher(type("Session", (), {"triggers": triggers})())
     calls = []
+
+    def slow():
+        calls.append("slow")
+        time.sleep(DISPATCH_BUDGET_MS / 1000 * 1.5)
+
     dispatcher(lambda: calls.append(1))
     dispatcher(lambda: calls.append(2))
+    dispatcher(slow)
+    dispatcher(lambda: calls.append(3))
 
+    # Cheap callbacks share one graphics cycle; a slow one ends the cycle.
     triggers.callback()
-    assert calls == [1]
+    assert calls == [1, 2, "slow"]
     triggers.callback()
-    assert calls == [1, 2]
+    assert calls == [1, 2, "slow", 3]
 
 
 def test_lodstone_volume_deletion_is_idempotent():
@@ -659,6 +1010,167 @@ def test_lodstone_volume_deletion_is_idempotent():
     assert volume.delete_calls == 1
     assert not volume.session._volume_update_manager._volumes_to_update
     assert not volume.session._volume_update_manager._displayed_volumes_to_update
+
+
+def _plane_model():
+    from types import SimpleNamespace
+
+    model = LodstoneZarrModel.__new__(LodstoneZarrModel)
+    model.ome_zarr_metadata = SimpleNamespace(multiscales=SimpleNamespace(spatial_indices=(0, 1, 2)))
+    return model
+
+
+def test_lodstone_proxy_planes_follow_orthoplanes_and_single_planes():
+    from types import SimpleNamespace
+
+    model = _plane_model()
+
+    def proxy(mode, shown, positions, region):
+        rendering = SimpleNamespace(image_mode=mode, orthoplanes_shown=shown, orthoplane_positions=positions)
+        return SimpleNamespace(rendering_options=rendering, region=(*region, (1, 1, 1)))
+
+    full = ((0, 0, 0), (9, 9, 9))
+    # ChimeraX orders orthoplanes x, y, z; data axes are z, y, x.
+    assert model._proxy_planes(proxy("orthoplanes", (True, False, True), (5, 6, 7), full)) == {2: 5, 0: 7}
+    assert model._proxy_planes(proxy("full region", (False,) * 3, (0, 0, 0), ((0, 0, 4), (9, 9, 4)))) == {0: 4}
+    assert model._proxy_planes(proxy("full region", (False,) * 3, (0, 0, 0), ((3, 0, 0), (3, 9, 9)))) == {2: 3}
+    assert model._proxy_planes(proxy("full region", (False,) * 3, (0, 0, 0), full)) is None
+
+
+def test_lodstone_unstreamed_image_modes_return_to_streamed_planes():
+    # Tilted slabs and box faces need data off the streamed planes; the proxy
+    # goes back to what is streamed instead of drawing an empty slab.
+    from types import SimpleNamespace
+
+    model = _plane_model()
+    model._name = "cell"
+    model.slice_axis, model.slice_index = 0, 40
+    model._syncing_region = False
+    messages = []
+    model.session = SimpleNamespace(logger=SimpleNamespace(status=lambda message, **_kw: messages.append(message)))
+    model.set_planes = lambda planes: pytest.fail("an unstreamed mode must not change the streams")
+
+    class Proxy:
+        def __init__(self):
+            self.rendering_options = SimpleNamespace(
+                image_mode="tilted slab",
+                orthoplanes_shown=(False,) * 3,
+                orthoplane_positions=(1, 2, 3),
+            )
+            self.region = ((0, 0, 0), (99, 99, 99), (4, 4, 4))
+            self.data = SimpleNamespace(size=(5000, 3000, 100))
+
+        def set_parameters(self, **options):
+            for name, value in options.items():
+                setattr(self.rendering_options, name, value)
+
+        def new_region(self, ijk_min, ijk_max, ijk_step, **_kw):
+            self.region = (tuple(ijk_min), tuple(ijk_max), tuple(ijk_step))
+
+    single = Proxy()
+    model.planes = {0: 40}
+    LodstoneZarrModel._proxy_changed(model, single, "rendering options changed")
+    assert single.rendering_options.image_mode == "full region"
+    # The overview step returns to the proxy's normal in-plane sampling.
+    assert single.region == ((0, 0, 40), (99, 99, 40), (5, 5, 1))
+    assert "tilted slab is not available" in messages[-1]
+
+    ortho = Proxy()
+    ortho.rendering_options.image_mode = "box faces"
+    model.planes = {0: 40, 2: 7}
+    LodstoneZarrModel._proxy_changed(model, ortho, "rendering options changed")
+    assert ortho.rendering_options.image_mode == "orthoplanes"
+    assert ortho.rendering_options.orthoplanes_shown == (True, False, True)
+    assert ortho.rendering_options.orthoplane_positions == (7, 2, 40)
+
+
+def test_lodstone_set_planes_reuses_moves_and_closes_axis_streams():
+    from types import SimpleNamespace
+
+    events = []
+
+    class Target:
+        def __init__(self, axis, index):
+            self.slice_axis, self.slice_index = axis, index
+            self.channel_index = 0
+            self._display_state = f"state-{axis}"
+
+        def plane_changed(self):
+            events.append(("plane", self.slice_axis, self.slice_index))
+
+        def close(self):
+            events.append(("close target", self.slice_axis))
+
+    class Controller:
+        def __init__(self, axis, index):
+            self.target = Target(axis, index)
+            self.index = [None, None, None]
+
+        def set_index(self, selection):
+            events.append(("index", self.target.slice_axis, tuple(selection)))
+
+        def close(self):
+            events.append(("close", self.target.slice_axis))
+
+    model = _plane_model()
+    model.source = SimpleNamespace(pyramid=SimpleNamespace(levels=[SimpleNamespace(shape=(100, 200, 300))]))
+    model.session = SimpleNamespace(main_view=SimpleNamespace(redraw_needed=False))
+    model.report_stream_status = lambda: None
+    created = []
+
+    def create_stream(axis, index, stream_axes=None, display_states=None):
+        created.append((axis, index, display_states))
+        return [Controller(axis, index)]
+
+    model._create_stream = create_stream
+    model.slice_axis, model.slice_index = 0, 50
+    model.planes = {0: 50}
+    model.streams = {0: [Controller(0, 50)]}
+    model._update_controllers()
+
+    # Orthoplanes: keep the z stream (moved), add y and x streams.
+    model.set_planes({0: 60, 1: 70, 2: 999})
+    assert [(axis, index) for axis, index, _states in created] == [(1, 70), (2, 299)]
+    assert created[0][2] == {0: "state-0"}
+    assert ("plane", 0, 60) in events and ("index", 0, (60, None, None)) in events
+    assert set(model.streams) == {0, 1, 2} and len(model.controllers) == 3
+    assert (model.slice_axis, model.slice_index) == (0, 60)
+
+    # Back to a single plane along x: the other streams close.
+    events.clear()
+    model.set_planes({2: 10})
+    assert set(model.streams) == {2}
+    assert {("close", 0), ("close target", 0), ("close", 1), ("close target", 1)} <= set(events)
+    assert (model.slice_axis, model.slice_index) == (2, 10)
+
+
+def test_lodstone_planes_present_levels_independently():
+    activated = []
+
+    class Target:
+        def __init__(self, axis):
+            self.slice_axis = axis
+            self._back_resources = {}
+            self._context_level = 3
+
+        def _activate_back(self, level):
+            self._back_resources.pop(level)
+            activated.append(self.slice_axis)
+
+        def _flush_deferred_retired(self):
+            pass
+
+    targets = [Target(0), Target(2)]
+    model = type("StreamingModel", (), {})()
+    model.controllers = [type("Controller", (), {"target": target})() for target in targets]
+    model.session = type("Session", (), {"main_view": type("MainView", (), {"redraw_needed": False})()})()
+    model.dispatcher = lambda callback: None
+    targets[0]._back_resources[1] = (object(), object())
+
+    # The x plane has nothing at level 1 yet; that must not hold back z.
+    LodstoneZarrModel.present_lodstone_level(model, 1, targets[0])
+
+    assert activated == [0]
 
 
 def test_lodstone_multichannel_back_buffers_switch_before_fronts_retire():
@@ -747,30 +1259,394 @@ def test_lodstone_context_phase_keeps_previous_focus_until_detail_is_ready():
     assert events == [("activate", 2)]
 
 
-def test_lodstone_streaming_requires_one_selected_timepoint():
+def test_lodstone_streaming_steps_through_timepoints():
     from chimerax.core.session import Session
 
     group, _data = _make_image(
         3,
         ["time", "space", "space", "space"],
-        (2, 4, 6, 8),
+        (3, 4, 6, 8),
     )
     session = Session("OME-Zarr Lodstone time-series test", offscreen_rendering=True)
 
-    with pytest.raises(OMEZarrFormatError, match="requires one timepoint"):
-        LodstoneZarrModel("time series", session, group)
+    # A time series opens at its first timepoint and streams any other.
+    model = LodstoneZarrModel("time series", session, group)
+    try:
+        assert model.time_count == 3 and model.time_index == 0
+        assert {tuple(controller.index) for controller in model.controllers} == {(0, None, None, None)}
+
+        model.set_time(2)
+        assert {controller.target.time_index for controller in model.controllers} == {2}
+        assert {tuple(controller.index) for controller in model.controllers} == {(2, None, None, None)}
+        assert model.status_title == "time series t=2"
+        model.set_time(9)
+        assert model.time_index == 2
+    finally:
+        model.delete()
 
     model = LodstoneZarrModel("time series", session, group, time_index=1)
     try:
         assert {controller.target.time_index for controller in model.controllers} == {1}
-        assert {tuple(controller.index) for controller in model.controllers} == {
-            (1, None, None, None),
-        }
     finally:
         model.delete()
 
-    with pytest.raises(OMEZarrFormatError, match="available range 0-1"):
-        LodstoneZarrModel("time series", session, group, time_index=2)
+    with pytest.raises(OMEZarrFormatError, match="available range 0-2"):
+        LodstoneZarrModel("time series", session, group, time_index=3)
+
+
+def test_lodstone_streamed_time_series_drives_the_model_like_a_map_series():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import StreamedTimeSeries
+
+    calls = []
+    model = SimpleNamespace(time_index=0, time_count=4, set_time=calls.append)
+    proxy = SimpleNamespace(name="cell - GFP", deleted=False, shown=lambda: True, data=SimpleNamespace(size=(8, 6, 4)))
+    series = StreamedTimeSeries(model, proxy)
+
+    assert series.number_of_times() == 4 and len(series.maps) == 4
+    assert series.grid_size() == (8, 6, 4)
+    series.show_time(3)
+    assert calls == [3]
+    assert series.time_shown(0) and not series.time_shown(3)
+
+
+def test_lodstone_new_timepoint_hides_detail_of_the_previous_one():
+    from src.lodstone_adapter import PreparedPublication
+
+    def publication(level, time):
+        array = np.ones((1, 2, 2), np.uint8)
+        return PreparedPublication(
+            1,
+            0,
+            level,
+            Region((time, 0, 0, 0), (time + 1, 1, 2, 2)),
+            array,
+            np.eye(5),
+            None,
+            4,
+            None,
+            "test",
+        )
+
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target._time_axis = 0
+    target.time_index = 0
+    volume = type("Volume", (), {"display": True, "deleted": False})
+    context, focus = volume(), volume()
+    target._front_resources = {2: (None, (None, None, context)), 0: (None, (None, None, focus))}
+    target._publication_context = {context: publication(2, 0), focus: publication(0, 0)}
+
+    target.set_time(1)
+    # Nothing of time 1 is shown yet: keep time 0 rather than nothing.
+    target._hide_stale_times(context)
+    assert context.display and focus.display
+
+    target._publication_context[context] = publication(2, 1)
+    target._hide_stale_times(context)
+    assert context.display and not focus.display
+
+
+def test_lodstone_context_level_fills_in_only_while_nothing_else_is_shown():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import PreparedPublication
+
+    def publication(level, time):
+        array = np.ones((1, 2, 2), np.uint8)
+        region = Region((time, 0, 0, 0), (time + 1, 1, 2, 2))
+        return PreparedPublication(1, 0, level, region, array, np.eye(5), None, 4, None, "test")
+
+    def change(level, loaded):
+        return SimpleNamespace(window=SimpleNamespace(level=level, key_regions={0: None} if loaded else {}))
+
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target._time_axis = 0
+    target.time_index = 0
+    target._planned_target_level = 0
+    target._context_level = 2
+    target._front_resources = {}
+    target._publication_context = {}
+
+    # The empty detail window does not hide a filling context window.
+    assert target._progress_level([change(0, False), change(2, True)]) == 2
+    assert target._progress_level([change(0, True), change(2, True)]) == 0
+
+    volume = type("Volume", (), {})
+    context = volume()
+    target._front_resources = {2: (None, (None, None, context))}
+    target._publication_context = {context: publication(2, 0)}
+    assert target._progress_level([change(2, True)]) == 2
+
+    # Another timepoint stays on screen until its context has fully loaded.
+    target.time_index = 1
+    assert target._progress_level([change(2, True)]) is None
+
+
+def test_lodstone_in_place_refresh_rebuilds_multichannel_blend():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import _grid_values_changed
+
+    calls = []
+    grid = SimpleNamespace(values_changed=lambda: calls.append("grid"))
+    blend = SimpleNamespace(map_values_changed=lambda: calls.append("blend"))
+    _grid_values_changed(grid, SimpleNamespace(_image=SimpleNamespace(_blend_image=blend)))
+    assert calls == ["grid", "blend"]
+
+    calls.clear()
+    _grid_values_changed(grid, SimpleNamespace(_image=None))
+    assert calls == ["grid"]
+
+
+@pytest.mark.parametrize(
+    ("start", "values", "expected"),
+    [
+        # Detail centers at coarse 2.125 .. 5.875: samples 3 and 4 are drawn
+        # (center to neighbouring center) entirely over loaded detail.
+        (8, np.ones(16), [0, 0, 0, 1, 1, 0, 0, 0]),
+        # From the image edge, where the context starts at its first center.
+        (0, np.ones(24), [1, 1, 1, 1, 1, 0, 0, 0]),
+        # One missing detail sample keeps the two coarse samples drawn over it.
+        (0, np.r_[np.ones(12), 0, np.ones(11)], [1, 1, 0, 0, 1, 0, 0, 0]),
+    ],
+)
+def test_lodstone_context_hides_only_samples_drawn_over_loaded_detail(start, values, expected):
+    from src.lodstone_adapter import PreparedPublication, _hidden_context
+
+    def publication(region, array, scale):
+        transform = np.diag([1.0, 1.0, scale, 1.0])
+        return PreparedPublication(1, 0, 0, region, array, transform, None, array.nbytes, None, "test")
+
+    focus_array = np.asarray(values, np.uint8).reshape(1, 1, -1)
+    focus = publication(Region((0, 0, start), (1, 1, start + focus_array.shape[2])), focus_array, 1.0)
+    context = publication(Region((0, 0, 0), (1, 1, 8)), np.ones((1, 1, 8), np.uint8), 4.0)
+
+    hidden = _hidden_context((1, 1, 8), context, focus, (0, 1, 2), None)
+
+    np.testing.assert_array_equal(hidden[0, 0], expected)
+
+
+def test_lodstone_context_hiding_with_rotated_levels_keeps_a_rim():
+    from src.lodstone_adapter import PreparedPublication, _hidden_context
+
+    def publication(region, array, transform):
+        return PreparedPublication(1, 0, 0, region, array, transform, None, array.nbytes, None, "test")
+
+    flip = np.diag([1.0, -1.0, -1.0, 1.0])
+    flip[1:3, 3] = 8.0
+    focus = publication(Region((0, 0, 0), (1, 8, 8)), np.ones((1, 8, 8), np.uint8), flip)
+    context = publication(Region((0, 0, 0), (1, 8, 8)), np.ones((1, 8, 8), np.uint8), np.eye(4))
+
+    hidden = _hidden_context((1, 8, 8), context, focus, (0, 1, 2), 0)
+
+    assert hidden[0, 1:-1, 1:-1].all()
+
+
+def _playback_model(levels, rate=None):
+    from time import perf_counter
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import ThroughputMeter
+
+    class Controller:
+        def __init__(self):
+            self.stream = SimpleNamespace(planner=SimpleNamespace(lod_bias=1.5))
+            self.index = (0, -1, -1, -1)
+            self.displayed_axes = (1, 2, 3)
+            self.phase = "idle"
+            self.planned_level = 0
+            self.last_view = "view"
+            self.replans = 0
+            region = SimpleNamespace(start=(0, 0, 0, 0), stop=(1, 4, 64, 64))
+            self.target = SimpleNamespace(_publication_window=lambda level: SimpleNamespace(region=region))
+
+        def request_replan(self):
+            self.replans += 1
+
+        def timepoint_bytes(self, level):
+            return None  # Not planned: estimate from the shown window.
+
+    model = LodstoneZarrModel.__new__(LodstoneZarrModel)
+    controller = Controller()
+    model.controllers = [controller]
+    model._name = "series"
+    model.source = SimpleNamespace(
+        pyramid=SimpleNamespace(levels=[SimpleNamespace(shape=shape, dtype=np.dtype("u1")) for shape in levels]),
+    )
+    model.session = SimpleNamespace(main_view=SimpleNamespace(redraw_needed=False), logger=SimpleNamespace(info=print))
+    model._playing = False
+    model._paused_lod_bias = {}
+    model._throughput = ThroughputMeter()
+    if rate is not None:
+        model._throughput.record(rate * 10, 0.0, 10.0)
+    model._playback_level = None
+    model._slow_steps = 0
+    model._step_noted = None
+    model._read_ahead_keys = set()
+    model._read_ahead = lambda: None
+    model._time_axis = 0
+    model.time_index = 0
+    model._time_changed_at = perf_counter()
+    return model, controller
+
+
+def test_lodstone_playback_streams_coarsest_level_and_waits_for_each_timepoint():
+    import src.lodstone_adapter as adapter
+
+    # Nothing measured yet: play the coarsest level.
+    model, controller = _playback_model([(9, 4, 64, 64), (9, 4, 32, 32)])
+    model.set_playing(True)
+    assert model._playback_level == 1
+    assert controller.stream.planner.lod_bias == adapter.PLAYBACK_LOD_BIAS
+    model.set_playing(False)
+    # The user's level of detail comes back, and the view refines.
+    assert controller.stream.planner.lod_bias == 1.5
+    assert controller.replans == 2
+
+    assert not model.time_loading()
+    model.time_index = 1  # The controller still streams timepoint 0.
+    assert model.time_loading()
+    model._time_changed_at -= adapter.PLAYBACK_MAX_WAIT_S + 1
+    assert not model.time_loading()  # Do not stall playback on a slow timepoint.
+
+
+def test_lodstone_playback_level_follows_the_download_rate(monkeypatch):
+    import src.lodstone_adapter as adapter
+
+    monkeypatch.setattr(adapter, "level_lod_bias", lambda levels, view, level: 10.0 * (level + 1))
+    levels = [(9, 4, 256, 256), (9, 4, 128, 128), (9, 4, 64, 64), (9, 4, 32, 32)]
+    # The shown window holds 4 x 64 x 64 bytes at level 0, a quarter of that at level 1.
+    model, controller = _playback_model(levels, rate=4 * 64 * 64 / 4 / adapter.PLAYBACK_STEP_S)
+    model.set_playing(True)
+    assert model._playback_level == 1
+    assert controller.stream.planner.lod_bias == 20.0
+
+    model.set_playing(False)
+    controller.planned_level = 0
+    model, controller = _playback_model(levels, rate=1e9)
+    model.set_playing(True)
+    # Fast enough for what is shown: play at the user's level of detail.
+    assert model._playback_level == 0
+    assert controller.stream.planner.lod_bias == 1.5
+
+    # Timepoints that keep loading slowly step playback coarser.
+    model._playing = True
+    for time_index in range(1, 1 + adapter.PLAYBACK_SLOW_STEPS):
+        model.time_index = time_index
+        controller.index = (time_index, -1, -1, -1)
+        model._time_changed_at -= adapter.PLAYBACK_SLOW_STEP_S + 0.1
+        assert not model.time_loading()
+    assert model._playback_level == 1
+    assert controller.stream.planner.lod_bias == 20.0
+    # Bytes read during playback (mostly read ahead) do not count.
+    model.record_throughput(1e12, 20.0, 21.0)
+    assert model._throughput.rate() == 1e9
+
+
+def test_lodstone_throughput_meter_combines_parallel_streams():
+    from src.lodstone_adapter import ThroughputMeter
+
+    meter = ThroughputMeter(window_s=10.0, min_busy_s=0.5)
+    assert meter.rate() is None
+    meter.record(100, 0.0, 1.0)
+    meter.record(100, 0.0, 1.0)  # A second channel loading at the same time.
+    assert meter.rate() == 200
+    meter.record(0, 5.0, 6.0)  # Waiting for data counts as loading time.
+    assert meter.rate() == 100
+    meter.record(2000, 6.0, 26.0)
+    assert meter.rate() == 2200 / 22  # Older loading fades proportionally.
+
+
+def test_lodstone_playback_level_picks_the_finest_level_that_keeps_up():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import TileKey, playback_level, tiles_bytes, window_timepoint_bytes
+
+    costs = [800, 200, 50]
+    asked = []
+
+    def cost(level):
+        asked.append(level)
+        return costs[level]
+
+    assert playback_level(cost, None, 0, 2) == 2
+    assert asked == []  # Nothing to compare against: no planning.
+    assert playback_level(cost, 1000, 0, 2) == 0
+    assert playback_level(cost, 300, 0, 2) == 1
+    assert playback_level(cost, 300, 2, 2) == 2  # Never finer than shown.
+    assert playback_level(cost, 10, 0, 2) == 2
+    assert 2 not in asked  # The coarsest level is the fallback anyway.
+
+    tile = SimpleNamespace(
+        key=TileKey(1, (0, 0), (-1, -1, -1)),
+        region=SimpleNamespace(start=(3, 0, 0), stop=(4, 16, 8)),
+    )
+    other = SimpleNamespace(key=TileKey(0, (0, 0), (-1, -1, -1)), region=tile.region)
+    assert tiles_bytes([tile, tile, other], 1, (1, 2), 2) == 2 * 16 * 8 * 2
+
+    levels = [SimpleNamespace(shape=shape, dtype=np.dtype("u2")) for shape in [(8, 100, 100), (8, 50, 50)]]
+    region = SimpleNamespace(start=(0, 0, 0), stop=(8, 40, 40))
+    assert window_timepoint_bytes(levels, (1, 2), 0, region, 0) == 40 * 40 * 2
+    assert window_timepoint_bytes(levels, (1, 2), 0, region, 1) == 20 * 20 * 2
+    assert window_timepoint_bytes(levels, (1, 2), 0, None, 1) == 50 * 50 * 2
+    wide = SimpleNamespace(start=(0, 0, 0), stop=(8, 400, 400))  # Clipped to the level.
+    assert window_timepoint_bytes(levels, (1, 2), 0, wide, 1) == 50 * 50 * 2
+
+
+def test_lodstone_read_ahead_reads_chunk_by_chunk():
+    from src.lodstone_adapter import _chunk_selections
+
+    pieces = list(_chunk_selections((slice(3, 4), slice(0, 5), slice(2, 9)), (1, 4, 4)))
+
+    assert pieces[0] == (slice(3, 4), slice(0, 4), slice(2, 4))
+    assert pieces[-1] == (slice(3, 4), slice(4, 5), slice(8, 9))
+    assert len(pieces) == 6
+
+
+def test_lodstone_blocks_stay_within_thin_chunks():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import level_block_shapes
+
+    def pyramid(*levels):
+        return SimpleNamespace(
+            levels=[SimpleNamespace(shape=shape, chunks=chunks, dtype=np.dtype("u2")) for shape, chunks in levels],
+        )
+
+    # One 2048 x 2332 plane per chunk at full resolution, as in many
+    # light-microscopy time-lapses: a 64-plane block would need 600 MB.
+    planes = pyramid(
+        ((10, 2, 150, 2048, 2332), (1, 1, 1, 2048, 2332)),
+        ((10, 2, 150, 256, 291), (1, 1, 64, 256, 291)),
+    )
+    assert level_block_shapes(planes, (2, 3, 4), (64, 128, 128)) == ((1, 512, 512), None)
+    # A slice of the same data reads one plane per block anyway.
+    assert level_block_shapes(planes, (3, 4), (256, 256)) is None
+
+    cubes = pyramid(((512, 512, 512), (64, 64, 64)))
+    assert level_block_shapes(cubes, (0, 1, 2), (64, 128, 128)) is None
+
+    # A slice target displays the slice axis too, but its blocks are 2-D.
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target.displayed_axes, target.slice_axis = (2, 3, 4), 2
+    wide = pyramid(((10, 2, 150, 4096, 16384), (1, 1, 4, 32, 16384)))
+    assert target._level_block_shapes(wide, (256, 256)) == ((128, 512),)
+    assert target._level_block_shapes(planes, (256, 256)) is None
+
+
+def test_lodstone_deleted_back_buffer_is_not_activated():
+    from types import SimpleNamespace
+
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    front = SimpleNamespace(display=True, deleted=False)
+    stale = SimpleNamespace(deleted=True)  # Setting display on it would raise.
+    target._front_resources = {0: ("front window", (None, None, front))}
+    target._back_resources = {0: ("stale window", (None, None, stale))}
+
+    assert target._activate_back(0) is None
+    assert front.display and target._front_resources[0][1][2] is front
+    assert 0 not in target._back_resources
 
 
 def test_lodstone_controller_skips_coverage_equivalent_plan_submissions():
@@ -1762,3 +2638,73 @@ def test_fsspec_entry_point_opens_both_zarr_formats(zarr_format):
     assert message == f"Opened {path}."
     assert list(models[0].child_models())[0].data.size == (8, 6, 4)
     session.models.close(models)
+
+
+def test_lodstone_ignores_placeholder_omero_windows():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import usable_display_window
+
+    def window(start, end):
+        return SimpleNamespace(start=start, end=end)
+
+    # A 0-1 placeholder on 16-bit data would draw every sample white.
+    assert not usable_display_window(window(0.0, 1.0), np.uint16)
+    assert usable_display_window(window(0.0, 1.0), np.float32)
+    assert usable_display_window(window(100, 900), np.uint16, (70, 2020))
+    assert not usable_display_window(window(5000, 9000), np.uint16, (70, 2020))
+    assert not usable_display_window(window(10, 10), np.uint16)
+    assert not usable_display_window(None, np.uint16)
+
+
+@pytest.mark.parametrize("channels", [1, 2])
+def test_lodstone_slice_levels_blend_only_for_several_channels(channels):
+    from types import SimpleNamespace
+
+    class Volume:
+        default_rgba = (0.0, 1.0, 0.0, 1.0)
+
+        def set_parameters(self, **kwargs):
+            self.__dict__.update(kwargs)
+
+    class Window:
+        data = np.zeros((1, 4, 4), dtype=np.uint16)
+
+    volume, window = Volume(), Window()
+    target = ChimeraXVolumeTarget.__new__(ChimeraXVolumeTarget)
+    target.resources = {window: (None, None, volume)}
+    target._display_state = None
+    target.slice_axis = 2
+    target.channel_index = 0
+    target.owner = SimpleNamespace(_channel_count=channels)
+    placeholder = SimpleNamespace(start=0.0, end=1.0)  # Ignored for 16-bit data.
+    target.metadata = SimpleNamespace(omero=SimpleNamespace(channels=[SimpleNamespace(window=placeholder)] * channels))
+    target._remember_display_state = lambda volume: None
+    target._pending_appearance = None
+
+    target._update_thresholds(window, (88.0, 616.0))
+
+    if channels == 1:
+        # Opaque black to white, like an electron micrograph.
+        assert volume.image_levels[-2:] == [(88.0, 1.0), (616.0, 1.0)]
+        assert volume.image_colors[-1] == (1.0, 1.0, 1.0, 1.0)
+    else:
+        # ChimeraX blends channels on one plane only from a transparent ramp.
+        assert volume.image_levels == [(88.0, 0.0), (616.0, 1.0)]
+        assert all(color[:3] == (0.0, 1.0, 0.0) for color in volume.image_colors)
+
+
+def test_lodstone_channels_with_one_omero_colour_take_palette_colours():
+    from types import SimpleNamespace
+
+    from src.lodstone_adapter import CHANNEL_PALETTE, palette_channel_rgba
+
+    def omero(*colors):
+        return SimpleNamespace(channels=[SimpleNamespace(color=color) for color in colors])
+
+    # Both channels white, as some writers store them: they would blend to grey.
+    assert palette_channel_rgba(omero("ffffff", "ffffff"), 2, 1) == CHANNEL_PALETTE[1]
+    assert palette_channel_rgba(None, 3, 2) == CHANNEL_PALETTE[2]
+    # Distinct OMERO colours, or a single channel, stay as they are.
+    assert palette_channel_rgba(omero("00ff00", "ff00ff"), 2, 0) is None
+    assert palette_channel_rgba(omero("ffffff"), 1, 0) is None

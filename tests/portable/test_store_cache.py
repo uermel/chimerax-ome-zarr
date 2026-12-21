@@ -185,3 +185,45 @@ def test_store_cache_size_is_adaptive_and_bounded():
     assert store_cache_size(128 * MEBIBYTE) == 256 * MEBIBYTE
     assert store_cache_size(16 * GIBIBYTE) == 2 * GIBIBYTE
     assert store_cache_size(64 * GIBIBYTE) == 4 * GIBIBYTE
+
+
+class SlowCountingStore(CountingStore):
+    def __init__(self, store, *, fail=False) -> None:
+        super().__init__(store)
+        self.fail = fail
+
+    async def get(self, key, prototype, byte_range=None):
+        self.gets[(key, repr(byte_range))] += 1
+        await asyncio.sleep(0.01)
+        if self.fail:
+            self.fail = False
+            raise OSError("connection reset")
+        return await self._store.get(key, prototype, byte_range)
+
+
+def test_cached_store_shares_concurrent_reads_of_one_key():
+    memory_store, prototype = _memory_store_with_payload()
+    slow_store = SlowCountingStore(memory_store)
+    store = CachedStore(slow_store, EncodedStoreCache(1024))
+
+    async def read_concurrently():
+        return await asyncio.gather(*(store.get("payload", prototype) for _ in range(5)))
+
+    values = asyncio.run(read_concurrently())
+
+    assert [value.to_bytes() for value in values] == [b"abcdef"] * 5
+    assert slow_store.gets[("payload", "None")] == 1
+
+
+def test_cached_store_waiters_read_again_when_the_shared_read_fails():
+    memory_store, prototype = _memory_store_with_payload()
+    slow_store = SlowCountingStore(memory_store, fail=True)
+    store = CachedStore(slow_store, EncodedStoreCache(1024))
+
+    async def read_concurrently():
+        return await asyncio.gather(*(store.get("payload", prototype) for _ in range(3)), return_exceptions=True)
+
+    first, *others = asyncio.run(read_concurrently())
+
+    assert isinstance(first, OSError)
+    assert [value.to_bytes() for value in others] == [b"abcdef"] * 2

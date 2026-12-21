@@ -453,11 +453,15 @@ def _open(
     filesystem: Optional[AbstractFileSystem] = None,
     streaming: bool = False,
     time: Optional[int] = None,
+    plane: Optional[str] = None,
+    plane_index: Optional[int] = None,
 ) -> Tuple[List[Model], str]:
     group = _open_group(session, root)
     kind = ome_zarr_group_kind(group)
     if time is not None and not streaming:
         raise OMEZarrFormatError("the time option currently requires 'streaming true'.")
+    if (plane is not None or plane_index is not None) and not streaming:
+        raise OMEZarrFormatError("the plane option currently requires 'streaming true'.")
     if streaming:
         if kind != "image":
             raise OMEZarrFormatError("Lodstone streaming currently supports direct OME-Zarr image groups only.")
@@ -470,7 +474,14 @@ def _open(
                 "Lodstone streaming is not installed; install the bundle's streaming extra.",
             ) from error
 
-        model = LodstoneZarrModel(name, session, group, time_index=time)
+        model = LodstoneZarrModel(
+            name,
+            session,
+            group,
+            time_index=time,
+            plane=plane,
+            plane_index=plane_index,
+        )
     elif kind == "image":
         model = _open_image_group(session, group, name, scales, initial_step, labels, read_ahead)
     elif kind == "bioformats2raw":
@@ -502,6 +513,8 @@ def open_ome_zarr(
     read_ahead: Optional[int] = None,
     streaming: bool = False,
     time: Optional[int] = None,
+    plane: Optional[str] = None,
+    plane_index: Optional[int] = None,
 ) -> Tuple[List[Model], str]:
     """Open local or remote OME-Zarr images, optionally with associated labels."""
 
@@ -522,6 +535,8 @@ def open_ome_zarr(
             filesystem=filesystem,
             streaming=streaming,
             time=time,
+            plane=plane,
+            plane_index=plane_index,
         )
         retm.extend(models)
         rets.append(message)
@@ -539,6 +554,8 @@ def open_ome_zarr_from_fs(
     read_ahead: Optional[int] = None,
     streaming: bool = False,
     time: Optional[int] = None,
+    plane: Optional[str] = None,
+    plane_index: Optional[int] = None,
 ) -> Tuple[List[Model], str]:
     root = _store_from_filesystem(fs, path)
     if log:
@@ -549,10 +566,10 @@ def open_ome_zarr_from_fs(
         read_ahead_option = "" if read_ahead is None else f" readAhead {read_ahead}"
         streaming_option = " streaming true" if streaming else ""
         time_option = "" if time is None else f" time {time}"
-        log_equivalent_command(
-            session,
-            f"open ngff:{proto}://{path}{label_option}{read_ahead_option}{streaming_option}{time_option}",
-        )
+        plane_option = "" if plane is None else f" plane {plane}"
+        plane_index_option = "" if plane_index is None else f" planeIndex {plane_index}"
+        options = f"{label_option}{read_ahead_option}{streaming_option}{time_option}{plane_option}{plane_index_option}"
+        log_equivalent_command(session, f"open ngff:{proto}://{path}{options}")
     return _open(
         session,
         root,
@@ -565,6 +582,8 @@ def open_ome_zarr_from_fs(
         filesystem=fs,
         streaming=streaming,
         time=time,
+        plane=plane,
+        plane_index=plane_index,
     )
 
 
@@ -578,6 +597,8 @@ def open_ome_zarr_from_store(
     read_ahead: Optional[int] = None,
     streaming: bool = False,
     time: Optional[int] = None,
+    plane: Optional[str] = None,
+    plane_index: Optional[int] = None,
 ) -> Tuple[List[Model], str]:
     return _open(
         session,
@@ -590,4 +611,6 @@ def open_ome_zarr_from_store(
         read_ahead=read_ahead,
         streaming=streaming,
         time=time,
+        plane=plane,
+        plane_index=plane_index,
     )
