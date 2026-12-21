@@ -97,6 +97,10 @@ with this mode yet.
 Time series stream one timepoint at a time. Opening one shows ChimeraX's Map Series slider; moving or playing it
 streams the new timepoint, keeping the previous one on screen until the new data arrives. `omezarr time #1 index 20`
 or `step 1` does the same from the command line, and the open command's `time` option picks the first timepoint.
+While playing, each timepoint is shown once it has loaded (or after a few seconds). Playback streams the finest
+level whose timepoint the measured download rate fetches in about a second (the coarsest one before anything has
+been measured), steps coarser when timepoints keep loading slowly, and reads the next timepoints of that level ahead.
+Stopping refines the view to the full detail for the camera. The log names the level played.
 
 Large 3D images, such as FIB-SEM stacks, can stream single planes instead of the whole volume:
 
@@ -107,7 +111,9 @@ open ngff:https://example.org/image.zarr streaming true plane z
 The model's volume behaves like a regular ChimeraX plane: move it with the Volume Viewer plane slider, the
 "move planes" mouse mode, or `omezarr plane #1 index 100` / `step -5`. Switching the volume to orthoplanes (Volume
 Viewer, or `volume #1.1 region all orthoplanes xyz`) streams every shown plane, and moving an orthoplane streams it at
-its new position.
+its new position. Plane streaming is chosen when opening: an image opened without `plane` keeps streaming the whole
+volume. A single channel shows as an opaque grayscale plane; several channels blend in their colors. Channels whose
+OMERO metadata gives them all the same color get distinct default colors.
 
 For 3D time series, the plugin uses idle time after a frame is drawn to preload future timepoints at the same region,
 sampling step, channel, and resolution level. By default it fills an adaptive, memory-bounded buffer. To limit the
